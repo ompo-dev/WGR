@@ -380,6 +380,9 @@ impl ApplicationHandler for App {
                             return;
                         }
                     }
+                    if input::ignore_benchmark_input() {
+                        return;
+                    }
                     if event.state == ElementState::Pressed && !event.repeat {
                         crate::mp::key_pressed(&name);
                     }
@@ -393,6 +396,9 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                if input::ignore_benchmark_input() {
+                    return;
+                }
                 if state == ElementState::Pressed {
                     self.last_escape = None;
                     focus_window(&window);
@@ -475,7 +481,7 @@ impl ApplicationHandler for App {
             std::process::exit(75);
         }
         #[allow(unused_mut)]
-        let mut wait = if crate::pad::poll() {
+        let mut wait = if !input::benchmark_isolated() && crate::pad::poll() {
             8
         } else if cfg!(target_os = "ios") {
             250
@@ -638,6 +644,11 @@ impl App {
         );
     }
     fn lock(&mut self, el: &ActiveEventLoop, window: &Window) {
+        // Do not grab the user's cursor for an automated benchmark. Window
+        // management and emergency shortcuts still work normally.
+        if input::benchmark_isolated() {
+            return;
+        }
         let native_lock = window.set_cursor_grab(CursorGrabMode::Locked);
         let confined = native_lock.is_err();
         let ok = native_lock

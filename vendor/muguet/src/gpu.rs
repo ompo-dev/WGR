@@ -392,6 +392,10 @@ pub static OCCLUDED: AtomicBool = AtomicBool::new(false);
 pub static SUSPENDED: AtomicBool = AtomicBool::new(false);
 
 pub static PRESENTS: AtomicU64 = AtomicU64::new(0);
+pub static SKIPPED_DRAWS: AtomicU64 = AtomicU64::new(0);
+pub static PENDING_PIPELINE_DRAWS: AtomicU64 = AtomicU64::new(0);
+pub static VALIDATION_ERRORS: AtomicU64 = AtomicU64::new(0);
+pub static LIVE_PIPELINES: AtomicU64 = AtomicU64::new(0);
 
 pub fn start(mem: &SharedMemory, ring: u64, size: u64, dbg: u64) {
     if STARTED.swap(true, Ordering::SeqCst) {
@@ -1843,6 +1847,20 @@ static ENCODER_BATCH_DRAWS: LazyLock<u64> = LazyLock::new(|| {
         .filter(|n| (64..=2048).contains(n))
         .unwrap_or(u64::MAX)
 });
+// Explosion-heavy frames may exceed the historical two batches per worker.
+// Allow bounded extra batches without increasing the number of worker threads.
+static ENCODER_MAX_BATCHES: LazyLock<usize> = LazyLock::new(|| {
+    encoder_max_batches(
+        std::env::var("WGR_ENCODER_MAX_BATCHES").ok().as_deref(),
+        *ENCODER_WORKERS,
+    )
+});
+fn encoder_max_batches(value: Option<&str>, workers: usize) -> usize {
+    value
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|n| (2..=64).contains(n))
+        .unwrap_or(workers * 2)
+}
 static EARLY_ENCODER_FINISH: LazyLock<bool> =
     LazyLock::new(|| std::env::var("WGR_EARLY_ENCODER_FINISH").as_deref() == Ok("1"));
 
@@ -1857,6 +1875,10 @@ fn encoder_batches_split_on_either_work_limit() {
     assert!(encoder_batch_full(16, 1, 16, 256));
     assert!(encoder_batch_full(1, 256, 16, 256));
     assert!(!encoder_batch_full(1, 256, 16, u64::MAX));
+    assert_eq!(encoder_max_batches(None, 6), 12);
+    assert_eq!(encoder_max_batches(Some("36"), 6), 36);
+    assert_eq!(encoder_max_batches(Some("0"), 6), 12);
+    assert_eq!(encoder_max_batches(Some("65"), 6), 12);
 }
 #[derive(Clone, Copy)]
 struct El {
@@ -2560,6 +2582,9 @@ pub struct Gpu {
     zero_vb: Option<Buffer>,
     zero_src: Option<Buffer>,
     scratch: Option<Buffer>,
+    // Reusable owned snapshot of the guest upload payload. The ring is
+    // shared with the game; never retain a borrowed pointer across submission.
+    upload_snapshot: Vec<u8>,
     packed_bc_pipeline: Option<ComputePipeline>,
     proxy_pipelines: HashMap<&'static str, RenderPipeline>,
     unfilt: HashMap<u64, (u128, u128)>,
@@ -2918,6 +2943,7 @@ impl Gpu {
             zero_vb: None,
             zero_src: None,
             scratch: None,
+            upload_snapshot: Vec::new(),
             packed_bc_pipeline: None,
             proxy_pipelines: HashMap::new(),
             unfilt: HashMap::new(),
@@ -3121,7 +3147,7 @@ impl Gpu {
             self.pass_st = PassSt::default();
             if self.finish_pool.is_some()
                 && self.sealed_encoders.len() + self.finishing_encoders.len()
-                    < *ENCODER_WORKERS * 2 - 1
+                    < *ENCODER_MAX_BATCHES - 1
                 && encoder_batch_full(
                     self.passes.saturating_sub(self.encoder_pass_start),
                     self.draws.saturating_sub(self.encoder_draw_start),
@@ -3912,7 +3938,27 @@ impl Gpu {
         data_addr: u64,
         no_overwrite: bool,
     ) {
-        let data = self.bytes(data_addr, size).to_vec();
+        if self.buf(id).is_none() {
+            return;
+        }
+        const RETAIN_LIMIT: usize = 1 << 20;
+        let reusable = size <= RETAIN_LIMIT as u64;
+        let mut data = if reusable {
+            std::mem::take(&mut self.upload_snapshot)
+        } else {
+            Vec::new()
+        };
+        data.clear();
+        data.extend_from_slice(self.bytes(data_addr, size));
+        self.upload_buffer_snapshot(id, offset, &data, no_overwrite);
+        if reusable && data.capacity() <= RETAIN_LIMIT {
+            data.clear();
+            self.upload_snapshot = data;
+        }
+    }
+
+    fn upload_buffer_snapshot(&mut self, id: u32, offset: u64, data: &[u8], no_overwrite: bool) {
+        let size = data.len() as u64;
         let used = self.used(id);
         let Some(b) = self.buf_mut(id) else { return };
         if let Some(sh) = b.shadow.as_mut() {
@@ -3930,7 +3976,7 @@ impl Gpu {
             // its old contents must stay visible to earlier commands, while
             // subsequent draws consume the new copy. This is the same
             // ordering already used for NO_OVERWRITE uploads.
-            if self.stage_ordered_buffer_upload(&g, offset, &data) {
+            if self.stage_ordered_buffer_upload(&g, offset, data) {
                 if *PERF_DIAGNOSTICS && !no_overwrite {
                     self.perf.staged_buffer_updates += 1;
                 }
@@ -7481,8 +7527,10 @@ impl Gpu {
             .unwrap_or_default();
         self.hot_recipe_ids.truncate(8192);
         let hot: HashSet<u64> = self.hot_recipe_ids.iter().copied().collect();
-        let selective =
-            std::env::var("WGR_HOT_PIPELINES").as_deref() == Ok("1") && hot.len() >= 128;
+        let policy = std::env::var("WGR_HOT_PIPELINES").unwrap_or_default();
+        let selective = policy == "1" && hot.len() >= 128;
+        let priority = policy == "priority" && hot.len() >= 128;
+        let mut cold = Vec::new();
         let mut reader =
             std::io::BufReader::with_capacity(64 << 10, file.take(RECIPE_LIMIT + (1 << 20)));
         let mut line = String::new();
@@ -7506,8 +7554,15 @@ impl Gpu {
             // The same record is decoded once, immediately before warm_one.
             if record.len() <= 256 << 10 && !record.is_empty() {
                 queued_bytes += record.len();
-                self.schedule_warm_recipe(id, record.into());
+                if priority && !hot.contains(&id) {
+                    cold.push((id, Box::<str>::from(record)));
+                } else {
+                    self.schedule_warm_recipe(id, record.into());
+                }
             }
+        }
+        for (id, record) in cold {
+            self.schedule_warm_recipe(id, record);
         }
         log(&format!(
             "pipeline recipe policy: selective={selective} indexed={} selected={}",
@@ -7532,8 +7587,21 @@ impl Gpu {
     }
 
     fn warm_step(&mut self, budget: Duration) {
+        // Bound speculative precompilation, never the on-demand pipeline path.
+        // Default remains the historical unbounded warmup for A/B comparison.
+        static LIMIT: LazyLock<u64> = LazyLock::new(|| {
+            std::env::var("WGR_WARM_PIPELINE_LIMIT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .filter(|&v| v >= 128)
+                .unwrap_or(u64::MAX)
+        });
+        if self.warmed >= *LIMIT {
+            self.warm.clear();
+            self.warm_waiting.clear();
+        }
         let start = Instant::now();
-        while start.elapsed() < budget && self.pipe_pending.len() < 8 {
+        while start.elapsed() < budget && self.pipe_pending.len() < 8 && self.warmed < *LIMIT {
             let Some((id, r)) = self.warm.pop_front() else {
                 break;
             };
@@ -10340,6 +10408,10 @@ impl Gpu {
             self.perf_frame_start = Instant::now();
         }
         self.presents += 1;
+        SKIPPED_DRAWS.store(self.skipped, Ordering::Relaxed);
+        PENDING_PIPELINE_DRAWS.store(self.pending_skips, Ordering::Relaxed);
+        VALIDATION_ERRORS.store(self.errors.load(Ordering::Relaxed), Ordering::Relaxed);
+        LIVE_PIPELINES.store(self.pipelines.len() as u64, Ordering::Relaxed);
         static LEARN_RECIPES: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
             matches!(
                 std::env::var("WGR_HOT_PIPELINES").as_deref(),

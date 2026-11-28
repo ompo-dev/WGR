@@ -36,6 +36,27 @@ const [a, b] = await Promise.all([ram.read(0, 0, 15), ram.read(0, 10, 31)]);
 assert.equal(calls, 1); assert.equal(bytes, 4096);
 assert.deepEqual([...a], Array.from({ length: 16 }, (_, i) => expected(0, i)));
 assert.deepEqual([...b], Array.from({ length: 22 }, (_, i) => expected(0, 10 + i)));
+// Speculative reads populate blocks without allocating an unused reply.
+let replyAllocations = 0, replyBytes = 0;
+sandbox.Uint8Array = new Proxy(Uint8Array, { construct(target, args) {
+  if (typeof args[0] === 'number') { replyAllocations++; replyBytes += args[0]; }
+  return Reflect.construct(target, args);
+}});
+const speculative = new Cache({ budget: 262144, size: () => 262144,
+  fetch: async (id, start, end) => Uint8Array.from({ length: end - start + 1 }, (_, i) => expected(id, start + i)) });
+assert.equal(await speculative.prefetch(0, 0, 131071), undefined);
+for (let i = 0; i < 64; i++) await speculative.prefetch(0, 0, 131071);
+assert.equal(replyAllocations, 0);
+assert.equal(replyBytes, 0);
+assert.equal(speculative.stats.fetched, 131072);
+const prefetched = await speculative.read(0, 333, 131071);
+assert.equal(replyAllocations, 1);
+assert.equal(replyBytes, prefetched.length);
+for (let i = 0; i < prefetched.length; i++) assert.equal(prefetched[i], expected(0, 333 + i));
+const [pendingPrefetch, pendingDemand] = await Promise.all([speculative.prefetch(1, 0, 8191), speculative.read(1, 10, 100)]);
+assert.equal(pendingPrefetch, undefined);
+assert.deepEqual([...pendingDemand], Array.from({ length: 91 }, (_, i) => expected(1, 10 + i)));
+sandbox.Uint8Array = Uint8Array;
 for (let id = 0; id < 12; id++) {
   const out = await ram.read(id, 333, 131400);
   assert.equal(out.length, 131068);

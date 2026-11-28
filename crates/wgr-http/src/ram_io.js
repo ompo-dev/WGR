@@ -188,10 +188,10 @@ class WgrRamCache {
   async read(id, start, end, low = false) {
     const size = this.size(id);
     if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start || end >= size || end - start >= 131072) throw Error('Intervalo RAM inválido');
-    const first = Math.floor(start / 4096), last = Math.floor(end / 4096), jobs = new Set(), cached = new Map();
+    const first = Math.floor(start / 4096), last = Math.floor(end / 4096), jobs = new Set(), cached = low ? null : new Map();
     for (let b = first; b <= last;) {
       const key = this.key(id, b), hit = this.touch(key);
-      if (hit) { cached.set(b, hit); this.stats.hits++; b++; continue; }
+      if (hit) { cached?.set(b, hit); this.stats.hits++; b++; continue; }
       this.stats.misses++;
       let job = this.pending.get(key);
       if (job) { if (!low) job.low = false; jobs.add(job); b++; continue; }
@@ -200,6 +200,8 @@ class WgrRamCache {
       job = this.request(id, a, b++, low); jobs.add(job);
     }
     this.pump();
+    // Prefetch only populates the cache; no consumer needs a contiguous copy.
+    if (low) { await Promise.all([...jobs].map(job => job.promise)); return; }
     const replies = await Promise.all([...jobs].map(async job => [job, await job.promise]));
     end = Math.min(end, this.size(id) - 1);
     const result = new Uint8Array(Math.max(0, end - start + 1));

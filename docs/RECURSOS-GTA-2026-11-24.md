@@ -99,3 +99,25 @@ Consulta somente leitura ao índice real: 43.063 objetos, 2.782 menores que 128 
 | Leitura do processo (MiB/s) | 12,06 | 12,17 | 11,29 |
 
 Primeira aprovação do gate estrito observada nesta série, com carga completa. A repetição, no mesmo binário e perfil, reprovou; a última janela registrou 3804 draws/frame e 209,1 passes/frame, sem skips ou erros de validação no log. Sem replay idêntico ou log preservado da primeira execução, não atribuir o ganho exclusivamente à mudança de alocação. Candidato não publicado e binário de controle restaurado com SHA-256 conferido. 10 testes do módulo de cache e 50 testes do runtime passaram; build release concluído. Resumos: `artifacts/perf-resource3-cache-size{,-repeat}-20261124-summary.json`; candidato: `artifacts/wgr-rage-cache-size-candidate.exe`.
+
+## Compatibilidade dos bind groups por máscara (experimento isolado)
+
+Base cb4ac63, sem o experimento de vértices nem alterações de streaming. `BoundBindGroupLayouts` mantém máscaras de slots atribuídos, esperados e compatíveis, atualizadas na mudança de identidade do layout. Preserva checagem do primeiro erro, ordem de rebinding, validação de tamanhos tardios e offsets dinâmicos. Fixture física de 3200 draws verifica pixel e rejeita troca de grupo válido para ausente ou incompatível. 50 testes unitários, fixture, build release, formatação, Clippy e smoke da base (3 execuções) passaram.
+
+| Métrica | Controle | Máscara |
+|---|---:|---:|
+| FPS mínimo | 57,69 | 50,74 |
+| FPS mediano | 69,55 | 53,60 |
+| Frames lentos | 167 | 1262 |
+| CPU (%) | 16,57 | 14,18 |
+| CPU ms-núcleo/frame | 39,71 | 52,27 |
+| RAM pico (GiB) | 4,83 | 5,12 |
+| VRAM pico (GiB) | 2,02 | 2,03 |
+| Leitura processo (MiB/s) | 16,77 | 3,85 |
+| Mundo (s) | 56,47 | 16,99 |
+| Última janela draws/frame | 3903 | 2931 |
+| Última janela passes/frame | 241,1 | 271,4 |
+| Bind groups em cache (última janela) | 2223 | 15881 |
+| RAM disponível mínima (MiB) | 646 | 412 |
+
+Ambos reprovaram o gate. Cargas gráficas e de streaming diferentes: não atribuir diferenças de FPS ou consumo exclusivamente à máscara. Ambos sem skips ou erros de validação nas janelas registradas, resolução interna 1920x1200. Não promover; preservar experimento no stash e restaurar código do renderer. O binário do recorde foi restaurado e seu SHA-256 conferido. Relatórios `artifacts/perf-binder-mask-{control,mask}-20261124-summary.json`, logs correspondentes, fixture `artifacts/binder-mask-fixture-20261124.log`, candidato `artifacts/wgr-rage-binder-mask-candidate.exe`. Priorizar comparações com carga determinística e investigar o aumento de bind groups distintos por frame, em vez de acumular alterações sem ganho reproduzível.

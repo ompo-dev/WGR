@@ -4,7 +4,12 @@ param(
     [ValidateSet('gta5','env_test')][string]$Map = 'gta5',
     [switch]$GpuLogs,
     [switch]$Stress,
+    [ValidateSet('Standard','Large','None')][string]$StressProfile = 'Standard',
+    [switch]$CameraAnchor,
+    [switch]$IsolatedInput,
     [switch]$Tuned,
+    [ValidateSet('Default','Priority')][string]$Warmup = 'Default',
+    [ValidateRange(128,65536)][int]$WarmPipelineLimit = 8192,
     [switch]$ResourceCounters,
     [ValidateRange(0,1000)][double]$MinimumFps = 0,
     [string]$Name = 'uncapped'
@@ -24,9 +29,22 @@ if ($GpuLogs) { $arguments += '--gta-logs' }
 # This is the interactive product under test, not a background helper. An
 # occluded/hidden window changes browser timers and invalidates presentation tests.
 $benchmarkStarted = Get-Date
-$isStress = [bool]($Stress -or $env:WGR_TEST_STRESS -eq '1')
+if ($Stress -and $StressProfile -eq 'None') { throw 'Use -StressProfile Standard ou Large com -Stress.' }
+if ($Map -ne 'gta5') {
+    if ($Stress -or $StressProfile -eq 'Large') { throw 'O teste de caças exige GTA V.' }
+    $StressProfile = 'None'
+}
+$isStress = $StressProfile -ne 'None'
+$worldDuration = switch ($StressProfile) { 'Standard' {40} 'Large' {70} default {30} }
+$requiredVehicles = switch ($StressProfile) { 'Standard' {18} 'Large' {54} default {0} }
+$requiredBursts = 2*$requiredVehicles
+$requiredScenario = if($CameraAnchor){4}else{2}
 $overrides = @{}
-if ($isStress) { $overrides['WGR_TEST_STRESS']='1'; $overrides['WGR_FRAME_PACING']='1' }
+$overrides['WGR_STRESS_CAMERA_ANCHOR'] = if($CameraAnchor){'1'}else{'0'}
+$overrides['WGR_BENCHMARK_ISOLATE_INPUT'] = if($IsolatedInput){'1'}else{'0'}
+if($IsolatedInput){$overrides['WGR_INPUT_INJECT']=$null;$overrides['WGR_TEST_LOOK_CONTROL']=$null;$overrides['WGR_MOUSE_CONTROL_LOOK']=$null}
+$overrides['WGR_TEST_STRESS'] = switch ($StressProfile) { 'Standard' {'1'} 'Large' {'3'} default {'0'} }
+if ($isStress) { $overrides['WGR_FRAME_PACING']='1' }
 if ($Tuned) {
     $overrides['WGR_PARALLEL_FINISH']='1'
     $overrides['WGR_ENCODER_WORKERS']='6'
@@ -39,21 +57,30 @@ if ($Tuned) {
     $overrides['WGR_HOT_PIPELINES']=$null
     $overrides['MUGUET_PERF_DIAGNOSTICS']=$null
 }
+if ($Warmup -eq 'Priority') {
+    $overrides['WGR_HOT_PIPELINES']='priority'
+    $overrides['WGR_WARM_PIPELINE_LIMIT']=[string]$WarmPipelineLimit
+}
 $savedEnv=@{}
 $rendererConfig=[ordered]@{}
 try {
     foreach($key in $overrides.Keys) {
         $savedEnv[$key]=[Environment]::GetEnvironmentVariable($key,'Process')
         [Environment]::SetEnvironmentVariable($key,$overrides[$key],'Process')
-    }
-    foreach($key in @('WGR_PARALLEL_FINISH','WGR_ENCODER_WORKERS','WGR_ENCODER_BATCH_PASSES','WGR_ENCODER_BATCH_DRAWS','WGR_LOCAL_BIND_CACHE','WGR_LOCAL_BIND_EPOCHS','WGR_SHARED_UNIFORM_LAYOUTS','WGR_UNIFORM_CHUNK_MIB','WGR_SHADER_AWARE_WARMUP','WGR_HOT_PIPELINES','MUGUET_PERF_DIAGNOSTICS','WGR_FRAME_PHASES','WGR_ASYNC_STATS','WGR_ASSET_HOT_CACHE_MIB','WGR_IO_WORKERS','WGR_GUEST_CORES','WGR_DISK_SINGLEFLIGHT','WGR_SHARED_CPU_STAGE','WGR_RING_STATS','WGR_UNIFORM_FRAME_SLOTS','WGR_EARLY_ENCODER_FINISH')) {
         $rendererConfig[$key]=[Environment]::GetEnvironmentVariable($key,'Process')
     }
+    foreach($key in @('WGR_PARALLEL_FINISH','WGR_ENCODER_WORKERS','WGR_ENCODER_BATCH_PASSES','WGR_ENCODER_BATCH_DRAWS','WGR_ENCODER_MAX_BATCHES','WGR_LOCAL_BIND_CACHE','WGR_LOCAL_BIND_EPOCHS','WGR_SHARED_UNIFORM_LAYOUTS','WGR_UNIFORM_CHUNK_MIB','WGR_SHADER_AWARE_WARMUP','WGR_HOT_PIPELINES','MUGUET_PERF_DIAGNOSTICS','WGR_FRAME_PHASES','WGR_ASYNC_STATS','WGR_ASSET_HOT_CACHE_MIB','WGR_IO_WORKERS','WGR_GUEST_CORES','WGR_DISK_SINGLEFLIGHT','WGR_DISK_READERS','WGR_SHARED_CPU_STAGE','WGR_RING_STATS','WGR_UNIFORM_FRAME_SLOTS','WGR_EARLY_ENCODER_FINISH')) {
+    $rendererConfig[$key]=[Environment]::GetEnvironmentVariable($key,'Process')
+    }
+    $rendererConfig['WGR_PRELINK_THREADS']=[Environment]::GetEnvironmentVariable('WGR_PRELINK_THREADS','Process')
+    $rendererConfig['WGR_FAST_IMPORTS']=[Environment]::GetEnvironmentVariable('WGR_FAST_IMPORTS','Process')
     $process = Start-Process -FilePath $exe -ArgumentList $arguments -WindowStyle Normal -PassThru
 } finally {
     foreach($key in $savedEnv.Keys) { [Environment]::SetEnvironmentVariable($key,$savedEnv[$key],'Process') }
 }
 $watch = [Diagnostics.Stopwatch]::StartNew()
+$nativeIdentities=[Collections.Generic.HashSet[string]]::new()
+$nativeMissingSamples=0; $nativeRestarted=$false; $nativeExitedEarly=$false
 while (-not $process.HasExited -and $watch.Elapsed.TotalSeconds -lt 930) {
     $sampleStarted=$watch.Elapsed.TotalSeconds
     # Follow only this process tree; other applications also use WebView2.
@@ -80,46 +107,108 @@ while (-not $process.HasExited -and $watch.Elapsed.TotalSeconds -lt 930) {
         $disk=Get-CimInstance Win32_PerfFormattedData_PerfDisk_PhysicalDisk -Filter "Name='_Total'" -ErrorAction SilentlyContinue | Select-Object DiskReadBytesPersec,DiskWriteBytesPersec,DiskReadsPersec,DiskWritesPersec
     }
     $samples.Add([pscustomobject]@{ seconds=[math]::Round($watch.Elapsed.TotalSeconds,3); sample_duration_ms=[math]::Round(($watch.Elapsed.TotalSeconds-$sampleStarted)*1000,1); members=$members; private_bytes=($members|Measure-Object private_bytes -Sum).Sum; working_bytes=($members|Measure-Object working_bytes -Sum).Sum; gpu_process_memory=$gpu; gpu_engines=$engines; system_physical_disk=$disk; free_disk_bytes=(Get-PSDrive C).Free; system_memory=$memory; visible_main_window=($process.MainWindowHandle -ne [IntPtr]::Zero) })
-    $samples | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $project "artifacts/perf-$Name-resources.json")
+    $nativeMembers=@($members | Where-Object name -eq 'wgr-rage')
+    foreach($nativeMember in $nativeMembers) { [void]$nativeIdentities.Add("$($nativeMember.pid):$($nativeMember.created)") }
+    if($nativeMembers.Count){$nativeMissingSamples=0}elseif($nativeIdentities.Count){$nativeMissingSamples++}
+    if($isStress -and $nativeIdentities.Count -gt 1){$nativeRestarted=$true}
+    if($isStress -and $nativeMissingSamples -ge 2 -and -not $process.HasExited){$nativeExitedEarly=$true}
+    if($nativeRestarted -or $nativeExitedEarly){
+        # Close only the launcher started by this benchmark. Preserve its
+        # partial report and logs rather than accepting a restarted session.
+        if(-not $process.HasExited){[void]$process.CloseMainWindow();[void]$process.WaitForExit(10000)}
+        break
+    }
     Start-Sleep -Seconds 5
     $process.Refresh()
 }
+# Avoid serializing the growing sample history repeatedly while the game
+# is competing for CPU, RAM and disk bandwidth.
+$samples | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $project "artifacts/perf-$Name-resources.json")
 if (-not $process.HasExited) { [void]$process.CloseMainWindow(); throw 'Benchmark excedeu o prazo; fechamento solicitado somente à janela de teste.' }
 $report = Get-Content -LiteralPath $reportPath -Raw | ConvertFrom-Json
 $values = @($report.fps_samples | Where-Object { $_.at_ms -ge ($report.world_at_ms + 4000) } | ForEach-Object { [double]$_.fps } | Sort-Object)
 if ($isStress) { $MinimumFps = [math]::Max(60,$MinimumFps) }
-$vehicles = 0; $bursts = 0; $stressFinished = $false; $peakExisting=0; $peakOnScreen=0; $fullLoadSamples=0
-$requiredVehicles=18; $requiredBursts=36
+$vehicles = 0; $bursts = 0; $targeted = 0; $destroyed = 0; $stressFinished = $false; $peakExisting=0; $peakOnScreen=0; $fullLoadSamples=0
+$targetHandles = [Collections.Generic.HashSet[int]]::new()
+$visibleHoldMs=0; $cameraAnchorEvent=$null; $cameraObservations=@();$inputLast=$null
 $frameIntervals = @()
 $ioSamples=@()
+$activeFps=@(); $phaseFps=@{spawn=@();formation=@();detonation=@();wreckage=@()}; $phase='spawn'; $activeEndSeconds=$null; $scenarioVersion=$null; $physicsWarningFirst=$null; $physicsWarningLast=$null; $renderFirst=$null; $renderLast=$null; $peakLivePipelines=0
 if ($isStress -and $report.diagnostic.game_id) {
     $logPath = Join-Path $env:LOCALAPPDATA ('WGR/profiles/'+$report.diagnostic.game_id+'/native-logs/output.log')
     if ((Test-Path -LiteralPath $logPath) -and (Get-Item -LiteralPath $logPath).LastWriteTime -ge $benchmarkStarted) {
         foreach ($line in (Get-Content -LiteralPath $logPath | Select-String 'native_stress_|"type":"game-fps"')) {
             if ($line.Line -match 'WGR_EVENT (\{.*\})') {
                 $event = $Matches[1] | ConvertFrom-Json
+                if($event.type -eq 'game-fps' -and $event.payload.render -and -not $stressFinished){
+                    $peakLivePipelines=[math]::Max($peakLivePipelines,[long]$event.payload.render.live_pipelines)
+                    if($event.payload.world_elapsed_ms -lt 4000 -or $null -eq $renderFirst){$renderFirst=$event.payload.render}
+                    $renderLast=$event.payload.render
+                }
                 if ($event.type -eq 'native_stress_vehicle') { $vehicles = [math]::Max($vehicles,[int]$event.count) }
-                if ($event.type -eq 'native_stress_burst') { $bursts = [math]::Max($bursts,[int]$event.count) }
-                if ($event.type -eq 'native_stress_finished') { $stressFinished = $true }
+                if ($event.type -eq 'native_stress_burst') {
+                    $bursts = [math]::Max($bursts,[int]$event.count)
+                    if ($event.vehicle_explosion -eq $true -and $event.handle) { [void]$targetHandles.Add([int]$event.handle) }
+                    $phase=if($bursts -ge $requiredBursts){'wreckage'}else{'detonation'}
+                }
+                if ($event.type -eq 'native_stress_finished') {
+                    $stressFinished = $event.profile -eq $StressProfile.ToLowerInvariant()
+                    $scenarioVersion = if ($null -ne $event.scenario_version) { [int]$event.scenario_version } elseif ($null -ne $event.destroyed -and $null -ne $event.targeted) { 2 } else { 1 }
+                    $targeted = [int]$event.targeted; $destroyed = [int]$event.destroyed
+                    $visibleHoldMs=[long]$event.visible_hold_ms
+                }
+                if ($event.type -eq 'native_stress_camera_anchor') { $cameraAnchorEvent=$event }
                 if ($event.type -eq 'native_stress_observation') {
+                    if($event.camera){$cameraObservations+=@($event.camera)}
+                    $targeted=[math]::Max($targeted,[int]$event.targeted)
+                    $destroyed=[math]::Max($destroyed,[int]$event.destroyed)
                     $peakExisting=[math]::Max($peakExisting,[int]$event.existing)
                     $peakOnScreen=[math]::Max($peakOnScreen,[int]$event.on_screen)
-                    if ($event.existing -ge $requiredVehicles -and $event.on_screen -ge $requiredVehicles -and $event.bursts -gt 0) { $fullLoadSamples++ }
+                    if ($event.intact -eq $requiredVehicles -and $event.on_screen -eq $requiredVehicles -and $event.targeted -eq 0) { $fullLoadSamples++; $phase='formation' }
                 }
-                if ($event.type -eq 'game-fps' -and $event.payload.world_elapsed_ms -ge 4000 -and $event.payload.frame_intervals) {
+                if ($event.type -eq 'game-fps' -and -not $stressFinished -and $event.payload.world_elapsed_ms -ge 4000 -and $event.payload.frame_intervals) {
+                    if($event.payload.input){$inputLast=$event.payload.input}
                     $frameIntervals += $event.payload.frame_intervals
+                    if ($null -ne $event.payload.physics_scratch_warnings) {
+                        if ($null -eq $physicsWarningFirst) { $physicsWarningFirst=[long]$event.payload.physics_scratch_warnings }
+                        $physicsWarningLast=[long]$event.payload.physics_scratch_warnings
+                    }
+                    $activeEndSeconds=$event.payload.world_elapsed_ms/1000.0
+                    if ([double]$event.payload.fps -gt 0) { $activeFps+= [double]$event.payload.fps; $phaseFps[$phase]+= [double]$event.payload.fps }
                     if($event.payload.io){$ioSamples+=@([pscustomobject]@{seconds=$event.payload.world_elapsed_ms/1000.0;io=$event.payload.io})}
                 }
             }
         }
     }
+    if ((Test-Path -LiteralPath $logPath) -and (Get-Item -LiteralPath $logPath).LastWriteTime -ge $benchmarkStarted) {
+        Copy-Item -LiteralPath $logPath -Destination (Join-Path $project "artifacts/$Name-output.log") -Force
+        $engineLog = Join-Path (Split-Path $logPath) 'engine.log'
+        if ((Test-Path -LiteralPath $engineLog) -and (Get-Item -LiteralPath $engineLog).LastWriteTime -ge $benchmarkStarted) { Copy-Item -LiteralPath $engineLog -Destination (Join-Path $project "artifacts/$Name-engine.log") -Force }
+    }
 }
-$stressComplete = -not $isStress -or ($vehicles -ge $requiredVehicles -and $bursts -ge $requiredBursts -and $stressFinished -and $fullLoadSamples -ge 5)
+if ($isStress) { $values=@($activeFps | Sort-Object) }
+function Get-SortedMedian($sorted) {
+    if ($sorted.Count -eq 0) { return $null }
+    $lo=[int][math]::Floor(($sorted.Count-1)/2)
+    $hi=[int][math]::Floor($sorted.Count/2)
+    return ($sorted[$lo]+$sorted[$hi])/2
+}
+$phaseStats=[ordered]@{}
+foreach($p in @('spawn','formation','detonation','wreckage')) {
+    $phaseValues=@($phaseFps[$p]|Sort-Object)
+    $phaseStats[$p]=[ordered]@{samples=$phaseValues.Count; min=if($phaseValues.Count){$phaseValues[0]}else{$null}; median=(Get-SortedMedian $phaseValues)}
+}
+$stressComplete = -not $isStress -or ($scenarioVersion -eq $requiredScenario -and $vehicles -eq $requiredVehicles -and $bursts -eq $requiredBursts -and $targeted -eq $requiredVehicles -and $targetHandles.Count -eq $requiredVehicles -and $destroyed -eq $requiredVehicles -and $stressFinished -and $fullLoadSamples -ge 5 -and (-not $CameraAnchor -or ($visibleHoldMs -ge 6000 -and $null -ne $cameraAnchorEvent)))
 $measuredFrames = ($frameIntervals | Measure-Object count -Sum).Sum
 $budgetMisses = ($frameIntervals | Measure-Object over_60fps_budget -Sum).Sum
 $frameOverflow = ($frameIntervals | Measure-Object overflow -Sum).Sum
 $framePacingPassed = $frameIntervals.Count -ge 20 -and $measuredFrames -gt 0 -and $budgetMisses -eq 0 -and $frameOverflow -eq 0
-$performancePassed = $report.world_confirmed -and $values.Count -ge 20 -and $stressComplete -and $values[0] -ge $MinimumFps -and (-not $isStress -or $framePacingPassed)
+$physicsIntegrityPassed = if ($null -ne $physicsWarningLast) { $physicsWarningLast -eq 0 } else { $null }
+$renderSkipped=if($null -ne $renderFirst -and $null -ne $renderLast){[long]$renderLast.skipped_draws-[long]$renderFirst.skipped_draws}else{$null}
+$renderPending=if($null -ne $renderFirst -and $null -ne $renderLast){[long]$renderLast.pending_pipeline_draws-[long]$renderFirst.pending_pipeline_draws}else{$null}
+$renderIntegrityPassed=($null -ne $renderSkipped -and $renderSkipped -eq 0 -and $renderPending -eq 0 -and $renderLast.validation_errors -eq 0)
+$inputIntegrityPassed= -not $IsolatedInput -or ($null -ne $inputLast -and $inputLast.benchmark_isolated -eq $true -and $inputLast.key_events -eq 0 -and $inputLast.relative_mouse_events -eq 0 -and $inputLast.absolute_events -eq 0 -and $inputLast.held_count -eq 0)
+$performancePassed = $report.world_confirmed -and -not $nativeRestarted -and -not $nativeExitedEarly -and $values.Count -ge 20 -and $stressComplete -and $values[0] -ge $MinimumFps -and (-not $isStress -or ($framePacingPassed -and $physicsIntegrityPassed -eq $true -and $renderIntegrityPassed -and $inputIntegrityPassed))
 $gpuTotals = @($samples | ForEach-Object {
     if (@($_.gpu_process_memory).Count -gt 0) {
         [pscustomobject]@{
@@ -132,7 +221,7 @@ $gpuTotals = @($samples | ForEach-Object {
 # CPU and process I/O deltas only for intervals with the same process set,
 # entirely after the warmup. Never subtract counters across process lifetimes.
 $logicalCpu=[Environment]::ProcessorCount
-$steady=@($samples | Where-Object { $_.seconds -ge ($report.world_at_ms/1000.0 + 4) })
+$steady=@($samples | Where-Object { $_.seconds -ge ($report.world_at_ms/1000.0 + 4) -and (-not $isStress -or ($null -ne $activeEndSeconds -and $_.seconds -le ($report.world_at_ms/1000.0 + $activeEndSeconds))) })
 $cpuSeconds=0.0; $wallSeconds=0.0; $ioRead=0.0; $ioWrite=0.0; $ioSeconds=0.0; $intervalCount=0
 for($i=1;$i -lt $steady.Count;$i++) {
     $a=$steady[$i-1];$b=$steady[$i];$dt=$b.seconds-$a.seconds
@@ -162,15 +251,21 @@ $summary = [ordered]@{
     name=$Name; map=$Map; fps_option=$Fps; world_confirmed=$report.world_confirmed
     renderer_profile=if($Tuned){'tuned-experimental'}else{'inherited'}; renderer_environment=$rendererConfig
     gpu_logs=[bool]$GpuLogs
+    warmup=$Warmup; warm_pipeline_limit=$rendererConfig['WGR_WARM_PIPELINE_LIMIT']; peak_live_pipelines=$peakLivePipelines; render_skipped_active=$renderSkipped; render_pending_active=$renderPending; render_integrity_passed=$renderIntegrityPassed
     first_frame_ms=$report.diagnostic.first_frame_ms; world_ms=$report.world_at_ms
-    samples=$values.Count; fps_median=if($values.Count){$values[[int][math]::Floor($values.Count/2)]}else{$null}
+    samples=$values.Count; fps_median=(Get-SortedMedian $values); stress_phase_fps=$phaseStats
     required_minimum_fps=$MinimumFps; performance_gate_passed=[bool]$performancePassed
-    stress_enabled=$isStress; stress_complete=$stressComplete; stress_vehicles=$vehicles; stress_bursts=$bursts
+    native_process_count=$nativeIdentities.Count; native_restarted=$nativeRestarted; native_exited_early=$nativeExitedEarly
+    stress_enabled=$isStress; stress_profile=$StressProfile; stress_scenario_version=$scenarioVersion; stress_complete=$stressComplete; stress_vehicles=$vehicles; stress_bursts=$bursts; stress_targeted=$targeted; stress_unique_targets=$targetHandles.Count; stress_destroyed=$destroyed; stress_required_destroyed=$requiredVehicles; world_duration_seconds=$worldDuration; stress_active_end_seconds=$activeEndSeconds
     stress_required_vehicles=$requiredVehicles; stress_required_bursts=$requiredBursts; stress_peak_existing=$peakExisting; stress_peak_on_screen=$peakOnScreen; stress_full_load_samples=$fullLoadSamples
+    stress_visible_hold_ms=$visibleHoldMs; stress_camera_anchor=$cameraAnchorEvent; stress_camera_observations=$cameraObservations
+    input_isolation_passed=$inputIntegrityPassed; input_final=$inputLast
     frame_pacing_windows=$frameIntervals.Count; frame_intervals_measured=$measuredFrames; frames_over_16_667ms=$budgetMisses
     frame_interval_max_ms=if($measuredFrames){($frameIntervals|Measure-Object max_us -Maximum).Maximum/1000}else{$null}
     frame_interval_worst_window_p99_ms=if($measuredFrames){($frameIntervals|Measure-Object p99_us -Maximum).Maximum/1000}else{$null}
     frame_pacing_passed=[bool]$framePacingPassed
+    physics_scratch_warnings_active=if($null -ne $physicsWarningFirst -and $null -ne $physicsWarningLast){$physicsWarningLast-$physicsWarningFirst}else{$null}
+    physics_scratch_warnings_total=$physicsWarningLast; physics_integrity_passed=$physicsIntegrityPassed
     fps_p10=if($values.Count){$values[[int][math]::Floor(($values.Count-1)*0.1)]}else{$null}
     fps_min=if($values.Count){$values[0]}else{$null}; fps_max=if($values.Count){$values[-1]}else{$null}
     linear_memory=$report.diagnostic.memory; configuration=$report.diagnostic.configuration
@@ -196,9 +291,9 @@ $summary = [ordered]@{
     peak_system_pages_input_per_sec=($samples.system_memory|Measure-Object PagesInputPersec -Maximum).Maximum
     free_disk_before=$before; free_disk_after=(Get-PSDrive C).Free
     visible_main_window_observed=(@($samples | Where-Object visible_main_window).Count -gt 0)
-    measurement='30 s após evento de mundo; FPS de submissão, não scanout. CPU por tempo de processador normalizado por CPUs lógicas, estimativa por frame usando FPS médio da janela oficial; amostras de recursos são mais esparsas. I/O do processo inclui arquivos, rede e dispositivos; disco físico e paginação são do sistema inteiro. Utilização GPU é o maior motor por amostra, não soma de motores distintos. Working sets podem conter páginas compartilhadas; memória GPU não equivale a heap Wasm.'
+    measurement="$worldDuration s após evento de mundo; FPS de submissão, não scanout. CPU por tempo de processador normalizado por CPUs lógicas, estimativa por frame usando FPS médio da janela oficial; amostras de recursos são mais esparsas. I/O do processo inclui arquivos, rede e dispositivos; disco físico e paginação são do sistema inteiro. Utilização GPU é o maior motor por amostra, não soma de motores distintos. Working sets podem conter páginas compartilhadas; memória GPU não equivale a heap Wasm."
 }
 $summary | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $project "artifacts/perf-$Name-summary.json")
 $summary | ConvertTo-Json -Depth 5
 if (-not $report.world_confirmed) { throw 'O mundo não foi confirmado; FPS de loading não conta.' }
-if (($isStress -or $MinimumFps -gt 0) -and -not $performancePassed) { throw 'Gate de desempenho reprovado: carga incompleta, amostras insuficientes, FPS abaixo do mínimo ou frames acima de 16,667 ms.' }
+if (($isStress -or $MinimumFps -gt 0) -and -not $performancePassed) { throw 'Gate reprovado: carga incompleta, reinício, FPS abaixo do mínimo, frames acima de 16,667 ms, falha de física ou integridade gráfica.' }

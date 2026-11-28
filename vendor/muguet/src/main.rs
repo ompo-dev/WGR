@@ -52,10 +52,21 @@ pub struct Runtime {
     pub imports: Vec<ImportSpec>,
     pub counts: Vec<AtomicU64>,
     pub start: Instant,
+    prelinked: Option<InstancePre<HostState>>,
 }
 
 pub struct HostState {
     pub pthread: u64,
+    pub(crate) invoke_cache: Option<host::InvokeCache>,
+}
+
+impl HostState {
+    fn new(pthread: u64) -> Self {
+        Self {
+            pthread,
+            invoke_cache: None,
+        }
+    }
 }
 
 pub static RT: OnceLock<Arc<Runtime>> = OnceLock::new();
@@ -343,13 +354,29 @@ pub fn make_runtime(startup: &config::Startup) -> Result<Arc<Runtime>> {
         }
     }
     let counts = imports.iter().map(|_| AtomicU64::new(0)).collect();
+    let mem = mem.context("module must import env.memory")?;
+    let prelinked = if std::env::var("WGR_PRELINK_THREADS").as_deref() == Ok("1") {
+        let t = Instant::now();
+        let store = Store::new(&engine, HostState::new(0));
+        let linker = link_imports(&engine, &store, &mem, &imports)?;
+        let pre = linker.instantiate_pre(&module)?;
+        eprintln!(
+            "[host] shared instance prelink: {} imports in {:?}",
+            imports.len(),
+            t.elapsed()
+        );
+        Some(pre)
+    } else {
+        None
+    };
     let rt = Arc::new(Runtime {
         engine,
         module,
-        mem: mem.context("module must import env.memory")?,
+        mem,
         imports,
         counts,
         start: Instant::now(),
+        prelinked,
     });
     RT.set(rt.clone()).ok();
     Ok(rt)
@@ -586,11 +613,15 @@ fn engine_config_for(ios: bool) -> Config {
     config
 }
 
-pub fn instantiate(rt: &Arc<Runtime>, pthread: u64) -> Result<(Store<HostState>, Instance)> {
-    let mut store = Store::new(&rt.engine, HostState { pthread });
-    let mut linker: Linker<HostState> = Linker::new(&rt.engine);
-    linker.define(&store, "env", "memory", rt.mem.clone())?;
-    for (idx, imp) in rt.imports.iter().enumerate() {
+fn link_imports(
+    engine: &Engine,
+    store: &Store<HostState>,
+    mem: &SharedMemory,
+    imports: &[ImportSpec],
+) -> Result<Linker<HostState>> {
+    let mut linker: Linker<HostState> = Linker::new(engine);
+    linker.define(store, "env", "memory", mem.clone())?;
+    for (idx, imp) in imports.iter().enumerate() {
         linker.func_new(
             &imp.module,
             &imp.name,
@@ -600,8 +631,118 @@ pub fn instantiate(rt: &Arc<Runtime>, pthread: u64) -> Result<(Store<HostState>,
             },
         )?;
     }
-    let instance = linker.instantiate(&mut store, &rt.module)?;
+    Ok(linker)
+}
+
+pub fn instantiate(rt: &Arc<Runtime>, pthread: u64) -> Result<(Store<HostState>, Instance)> {
+    let mut store = Store::new(&rt.engine, HostState::new(pthread));
+    let instance = if let Some(pre) = &rt.prelinked {
+        pre.instantiate(&mut store)?
+    } else {
+        link_imports(&rt.engine, &store, &rt.mem, &rt.imports)?
+            .instantiate(&mut store, &rt.module)?
+    };
     Ok((store, instance))
+}
+
+#[cfg(all(test, feature = "jit"))]
+#[test]
+fn prelinked_threads_keep_shared_memory_and_independent_host_state() -> Result<()> {
+    use wasm_encoder::{
+        EntityType, ExportKind, ExportSection, ImportSection, MemoryType as WasmMemoryType,
+        Module as WasmModule, TypeSection, ValType as WasmValType,
+    };
+    let mut config = Config::new();
+    config
+        .wasm_threads(true)
+        .shared_memory(true)
+        .wasm_memory64(true);
+    let engine = Engine::new(&config)?;
+    let mut types = TypeSection::new();
+    types.ty().function([], [WasmValType::I64]);
+    let mut imports = ImportSection::new();
+    imports.import(
+        "env",
+        "memory",
+        EntityType::Memory(WasmMemoryType {
+            minimum: 1,
+            maximum: Some(2),
+            memory64: true,
+            shared: true,
+            page_size_log2: None,
+        }),
+    );
+    for n in 0..256 {
+        imports.import("env", &format!("f{n}"), EntityType::Function(0));
+    }
+    let mut exports = ExportSection::new();
+    exports.export("get_thread", ExportKind::Func, 255);
+    exports.export("memory", ExportKind::Memory, 0);
+    let mut wasm = WasmModule::new();
+    wasm.section(&types).section(&imports).section(&exports);
+    let module = Module::new(&engine, wasm.finish())?;
+    let memory_type = match module.imports().next().unwrap().ty() {
+        ExternType::Memory(m) => m,
+        _ => unreachable!(),
+    };
+    let mem = SharedMemory::new(&engine, memory_type)?;
+    let make_linker = |store: &Store<HostState>| -> Result<Linker<HostState>> {
+        let mut linker = Linker::new(&engine);
+        linker.define(store, "env", "memory", mem.clone())?;
+        for n in 0..256 {
+            linker.func_wrap(
+                "env",
+                &format!("f{n}"),
+                |caller: Caller<'_, HostState>| -> i64 { caller.data().pthread as i64 },
+            )?;
+        }
+        Ok(linker)
+    };
+    let pre = {
+        let store = Store::new(&engine, HostState::new(0));
+        make_linker(&store)?.instantiate_pre(&module)?
+    };
+    for shared in [false, true, true, false, false, true] {
+        let start = Instant::now();
+        std::thread::scope(|scope| -> Result<()> {
+            let mut jobs = Vec::new();
+            for worker in 0..4 {
+                let pre = &pre;
+                let engine = &engine;
+                let module = &module;
+                let mem = &mem;
+                let make_linker = &make_linker;
+                jobs.push(scope.spawn(move || -> Result<()> {
+                    for n in 0..16 {
+                        let pthread = worker * 16 + n + 1;
+                        let mut store = Store::new(engine, HostState::new(pthread));
+                        let instance = if shared {
+                            pre.instantiate(&mut store)?
+                        } else {
+                            make_linker(&store)?.instantiate(&mut store, module)?
+                        };
+                        let thread =
+                            instance.get_typed_func::<(), i64>(&mut store, "get_thread")?;
+                        assert_eq!(thread.call(&mut store, ())?, pthread as i64);
+                        let exported = instance
+                            .get_shared_memory(&mut store, "memory")
+                            .context("shared memory export")?;
+                        assert_eq!(exported.data().as_ptr(), mem.data().as_ptr());
+                    }
+                    Ok(())
+                }));
+            }
+            for job in jobs {
+                job.join().expect("thread panicked")?;
+            }
+            Ok(())
+        })?;
+        eprintln!(
+            "prelink={shared} instances=64 imports=256 elapsed_ms={:.3}",
+            start.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+    Ok(())
 }
 
 pub fn spawn_pthread(pthread_ptr: u64, start_routine: u64, arg: u64) -> i32 {

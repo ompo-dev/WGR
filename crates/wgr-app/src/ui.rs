@@ -2631,6 +2631,13 @@ impl Shell {
                 self.smoke_report["capture_requested_at"] = serde_json::json!(elapsed);
             }
             let keep_open = std::env::args().any(|arg| arg == "--gta-keep-open");
+            // Stress benchmarks need to observe the entire formation, all
+            // detonations and the falling wreckage before closing the game.
+            let world_duration_ms = match std::env::var("WGR_TEST_STRESS").as_deref() {
+                Ok("1" | "standard") => 40_000,
+                Ok("3" | "large") => 70_000,
+                _ => 30_000,
+            };
             if std::env::args().any(|arg| arg == "--gta-trace")
                 && let Some(session) = &self.session
             {
@@ -2661,7 +2668,8 @@ impl Shell {
                 }
             }
             if self.error
-                || (!keep_open && (elapsed >= 900 || world_elapsed.is_some_and(|ms| ms >= 30000)))
+                || (!keep_open
+                    && (elapsed >= 900 || world_elapsed.is_some_and(|ms| ms >= world_duration_ms)))
             {
                 self.smoke_report["port_reports_frames"] = serde_json::json!(reported);
                 self.smoke_report["world_confirmed"] = serde_json::json!(world_ms.is_some());

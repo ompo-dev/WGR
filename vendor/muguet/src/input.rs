@@ -17,6 +17,39 @@ static MOUSE_Y_UNITS: AtomicU64 = AtomicU64::new(0);
 static MOUSE_RAW_X_EVENTS: AtomicU64 = AtomicU64::new(0);
 static MOUSE_RAW_Y_EVENTS: AtomicU64 = AtomicU64::new(0);
 static MOUSE_ABS_EVENTS: AtomicU64 = AtomicU64::new(0);
+static ISOLATED_BENCHMARK: LazyLock<bool> = LazyLock::new(|| {
+    isolated_benchmark(
+        std::env::var("WGR_TEST_STRESS").ok().as_deref(),
+        std::env::var("WGR_BENCHMARK_ISOLATE_INPUT").ok().as_deref(),
+    )
+});
+static IGNORED_BENCHMARK_EVENTS: AtomicU64 = AtomicU64::new(0);
+
+fn isolated_benchmark(stress: Option<&str>, isolate: Option<&str>) -> bool {
+    matches!(stress, Some("1" | "3" | "standard" | "large")) && isolate == Some("1")
+}
+
+pub fn benchmark_isolated() -> bool {
+    *ISOLATED_BENCHMARK
+}
+
+pub fn ignore_benchmark_input() -> bool {
+    if benchmark_isolated() {
+        IGNORED_BENCHMARK_EVENTS.fetch_add(1, Ordering::Relaxed);
+        true
+    } else {
+        false
+    }
+}
+
+#[test]
+fn isolation_requires_explicit_stress_mode() {
+    assert!(!isolated_benchmark(None, Some("1")));
+    assert!(!isolated_benchmark(Some("0"), Some("1")));
+    assert!(!isolated_benchmark(Some("1"), None));
+    assert!(isolated_benchmark(Some("1"), Some("1")));
+    assert!(isolated_benchmark(Some("large"), Some("1")));
+}
 // Experimental, per-frame horizontal look bridge for the GTA control layer.
 // It does not consume or replace the standard dX word in shared WASM memory.
 static CONTROL_LOOK_X: AtomicI32 = AtomicI32::new(0);
@@ -259,6 +292,9 @@ fn start_menu_key(code: &str) {
 }
 
 pub fn key(winit_name: &str, pressed: bool, repeat: bool, text: Option<&str>, ctrl_or_cmd: bool) {
+    if ignore_benchmark_input() {
+        return;
+    }
     KEY_EVENTS.fetch_add(1, Ordering::Relaxed);
     let code = dom_code(winit_name);
     if pressed && !repeat {
@@ -312,6 +348,9 @@ pub fn key(winit_name: &str, pressed: bool, repeat: bool, text: Option<&str>, ct
 }
 
 pub fn button(dom_button: usize, pressed: bool) {
+    if ignore_benchmark_input() {
+        return;
+    }
     let bit = 1 << [0, 2, 1, 3, 4].get(dom_button).copied().unwrap_or(0);
     if let Some(b) = word(BTN) {
         if pressed {
@@ -323,6 +362,9 @@ pub fn button(dom_button: usize, pressed: bool) {
 }
 
 pub fn mouse_pos(x: i32, y: i32) {
+    if ignore_benchmark_input() {
+        return;
+    }
     MOUSE_ABS_EVENTS.fetch_add(1, Ordering::Relaxed);
     let (w, h) = size();
     let (x, y) = (x.clamp(0, w - 1), y.clamp(0, h - 1));
@@ -352,6 +394,9 @@ pub fn look_sens() -> f64 {
 static FRAC: Mutex<(f64, f64)> = Mutex::new((0.0, 0.0));
 
 pub fn mouse_delta_f(dx: f64, dy: f64) {
+    if ignore_benchmark_input() {
+        return;
+    }
     MOUSE_EVENTS.fetch_add(1, Ordering::Relaxed);
     MOUSE_X_UNITS.fetch_add(dx.abs() as u64, Ordering::Relaxed);
     MOUSE_Y_UNITS.fetch_add(dy.abs() as u64, Ordering::Relaxed);
@@ -427,6 +472,9 @@ fn mouse_delta(dx_: i32, dy_: i32) {
     }
 }
 pub fn wheel(notches: i32) {
+    if ignore_benchmark_input() {
+        return;
+    }
     if notches != 0 {
         if let Some(z) = word(DZ) {
             z.fetch_add(notches, Ordering::SeqCst);
@@ -446,6 +494,8 @@ pub fn inject(dx: i32, dy: i32) {
 pub fn snapshot() -> serde_json::Value {
     serde_json::json!({
         "ready": base().is_some(),
+        "benchmark_isolated": benchmark_isolated(),
+        "ignored_benchmark_events": IGNORED_BENCHMARK_EVENTS.load(Ordering::Relaxed),
         "focused": crate::pad::FOCUSED.load(Ordering::Relaxed),
         "captured": CAPTURED.load(Ordering::Relaxed),
         "held_count": HELD.lock().unwrap().len(),

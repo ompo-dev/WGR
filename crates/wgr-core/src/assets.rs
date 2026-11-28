@@ -1,6 +1,6 @@
 use crate::security::{rooted_file, safe_relative};
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -63,6 +63,9 @@ fn file_hash(path: &Path) -> Result<String> {
 pub struct DiskCache {
     root: PathBuf,
     db: Mutex<Connection>,
+    // Optional WAL readers for the first lookup only. Revalidation and
+    // eviction continue to share the writer mutex.
+    readers: Vec<Mutex<Connection>>,
     limit: u64,
     pinned: Mutex<HashSet<String>>,
     // Defer repetitive cache-LRU writes into short SQLite transactions.
@@ -89,6 +92,10 @@ impl DiskCache {
     }
 
     pub fn open(root: PathBuf, limit: u64) -> Result<Self> {
+        Self::open_with_readers(root, limit, 0)
+    }
+
+    pub fn open_with_readers(root: PathBuf, limit: u64, reader_count: usize) -> Result<Self> {
         fs::create_dir_all(root.join("objects"))?;
         fs::create_dir_all(root.join("staging"))?;
         for entry in fs::read_dir(root.join("staging"))? {
@@ -127,9 +134,22 @@ impl DiskCache {
                 BEGIN UPDATE cache_totals SET bytes=bytes-OLD.size WHERE id=1; END;
             CREATE TRIGGER IF NOT EXISTS cache_objects_size AFTER UPDATE OF size ON objects
                 BEGIN UPDATE cache_totals SET bytes=bytes+NEW.size-OLD.size WHERE id=1; END;")?;
+        let mut readers = Vec::new();
+        for _ in 0..reader_count.min(8) {
+            let reader = Connection::open_with_flags(
+                root.join("cache.sqlite"),
+                OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )?;
+            reader.busy_timeout(std::time::Duration::from_secs(5))?;
+            // Bound additional SQLite page caches to 512 KiB per reader.
+            reader.execute_batch("PRAGMA cache_size=-512; PRAGMA query_only=ON;")?;
+            reader.set_prepared_statement_cache_capacity(8);
+            readers.push(Mutex::new(reader));
+        }
         Ok(Self {
             root,
             db: Mutex::new(db),
+            readers,
             limit,
             pinned: Mutex::new(HashSet::new()),
             accessed: Mutex::new(HashMap::new()),
@@ -198,24 +218,36 @@ impl DiskCache {
         })
     }
     /// Bounded, verified bytes in one file pass; callers need no path pin.
+    fn read_entry(&self, key: &str) -> Result<Option<(String, Option<u64>)>> {
+        fn lookup(db: &Connection, key: &str) -> Result<Option<(String, Option<u64>)>> {
+            Ok(db.prepare_cached("SELECT refs.hash, objects.size FROM refs LEFT JOIN objects ON objects.hash=refs.hash WHERE refs.key=?1")?
+                .query_row([key], |r| {
+                    let size: Option<i64> = r.get(1)?;
+                    Ok((r.get(0)?, size.and_then(|n| u64::try_from(n).ok())))
+                }).optional()?)
+        }
+        for reader in &self.readers {
+            if let Ok(db) = reader.try_lock() {
+                return lookup(&db, key);
+            }
+        }
+        let waited = Instant::now();
+        let db = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Cache ocupado"))?;
+        self.read_lock_wait_ns
+            .fetch_add(waited.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        lookup(&db, key)
+    }
+
     pub fn read(&self, key: &str, limit: usize) -> Result<Option<Vec<u8>>> {
         // The original shared SQLite lock covered disk I/O and SHA-256 of
         // the entire 128-KiB object. During gameplay dozens of parallel
         // readers therefore queued on *one* file read/hash. Look up a stable
         // content-addressed hash first; verify bytes outside the DB lock;
         // then revalidate the key before touching the LRU timestamp.
-        let waited = Instant::now();
-        let entry: Option<(String, Option<u64>)> = {
-            let db = self
-                .db
-                .lock()
-                .map_err(|_| anyhow::anyhow!("Cache ocupado"))?;
-            self.read_lock_wait_ns
-                .fetch_add(waited.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            db.prepare_cached("SELECT refs.hash, objects.size FROM refs LEFT JOIN objects ON objects.hash=refs.hash WHERE refs.key=?1")?
-                .query_row([key], |r| Ok((r.get(0)?, r.get(1)?)))
-                .optional()?
-        };
+        let entry = self.read_entry(key)?;
         let Some((hash, size_hint)) = entry else {
             return Ok(None);
         };
@@ -913,7 +945,11 @@ mod tests {
     #[test]
     fn concurrent_verified_readers_and_batch_writers_keep_cache_consistent() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let cache = std::sync::Arc::new(DiskCache::open(temp.path().into(), 16 << 20)?);
+        let cache = std::sync::Arc::new(DiskCache::open_with_readers(
+            temp.path().into(),
+            16 << 20,
+            4,
+        )?);
         let contents: Vec<u8> = (0..128 << 10).map(|i| (i % 251) as u8).collect();
         cache.put("constant", &contents)?;
         cache.unpin_all();
@@ -942,6 +978,68 @@ mod tests {
         });
         assert_eq!(cache.read("constant", 128 << 10)?, Some(contents));
         assert!(cache.stats()?.bytes <= cache.stats()?.limit);
+        Ok(())
+    }
+
+    #[test]
+    fn pooled_readers_observe_remaps_and_verify_corruption() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let cache = DiskCache::open_with_readers(temp.path().into(), 1 << 20, 4)?;
+        cache.put("key", b"first")?;
+        assert_eq!(cache.read("key", 16)?.as_deref(), Some(&b"first"[..]));
+        let second = cache.put("key", b"second")?;
+        assert_eq!(cache.read("key", 16)?.as_deref(), Some(&b"second"[..]));
+        // Invalid allocation hints cannot override verified contents.
+        cache.db.lock().unwrap().execute(
+            "UPDATE objects SET size=-1 WHERE hash=?1",
+            [sha256(b"second")],
+        )?;
+        assert_eq!(cache.read("key", 16)?.as_deref(), Some(&b"second"[..]));
+        assert!(cache.read("key", 3).is_err());
+        fs::write(second, b"broken")?;
+        assert!(cache.read("key", 16)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "benchmark local de cache verificado"]
+    fn compare_wal_reader_pool() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let bytes: Vec<u8> = (0..128 << 10).map(|n| (n % 251) as u8).collect();
+        let cache = DiskCache::open(temp.path().into(), 64 << 20)?;
+        for n in 0..128 {
+            let mut block = bytes.clone();
+            block[0] = n as u8;
+            cache.put(&format!("block-{n}"), &block)?;
+            cache.unpin_all();
+        }
+        drop(cache);
+        for readers in [0, 4, 4, 0, 0, 4] {
+            let cache = DiskCache::open_with_readers(temp.path().into(), 64 << 20, readers)?;
+            let started = Instant::now();
+            std::thread::scope(|scope| {
+                for worker in 0..16 {
+                    let cache = &cache;
+                    let bytes = &bytes;
+                    scope.spawn(move || {
+                        for n in 0..128 {
+                            let index = (worker * 13 + n * 17) % 128;
+                            let data = cache
+                                .read(&format!("block-{index}"), 128 << 10)
+                                .unwrap()
+                                .unwrap();
+                            assert_eq!(data[0], index as u8);
+                            assert_eq!(&data[1..], &bytes[1..]);
+                        }
+                    });
+                }
+            });
+            let (wait, verify, _, _) = cache.read_timings();
+            eprintln!(
+                "wal readers={readers} reads=2048 elapsed_ms={} lock_wait_ms={wait} verify_ms={verify}",
+                started.elapsed().as_millis()
+            );
+        }
         Ok(())
     }
     #[test]

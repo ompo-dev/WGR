@@ -51,6 +51,43 @@ static GUEST_CORES: LazyLock<i64> = LazyLock::new(|| {
 
 static STOPPED: AtomicBool = AtomicBool::new(false);
 static FATAL: Mutex<Option<String>> = Mutex::new(None);
+const PHYSICS_SCRATCH_WARNING: &str =
+    "Warning: Physics breaking operation aborted due to scratchpad running out of space.";
+static PHYSICS_SCRATCH_WARNINGS: AtomicU64 = AtomicU64::new(0);
+static VERBOSE_PHYSICS_WARNINGS: LazyLock<bool> =
+    LazyLock::new(|| std::env::var("WGR_VERBOSE_PHYSICS_WARNINGS").as_deref() == Ok("1"));
+
+pub fn physics_scratch_warnings() -> u64 {
+    PHYSICS_SCRATCH_WARNINGS.load(Ordering::Relaxed)
+}
+
+fn physics_warning_log_sample(line: &str, count: &AtomicU64, verbose: bool) -> Option<u64> {
+    if line.trim() != PHYSICS_SCRATCH_WARNING {
+        return None;
+    }
+    let n = count.fetch_add(1, Ordering::Relaxed) + 1;
+    Some(if verbose || n.is_power_of_two() { n } else { 0 })
+}
+
+#[cfg(test)]
+#[test]
+fn physics_warning_sampling_preserves_exact_count_and_other_messages() {
+    let count = AtomicU64::new(0);
+    let logged: Vec<_> = (0..1000)
+        .filter_map(|_| physics_warning_log_sample(PHYSICS_SCRATCH_WARNING, &count, false))
+        .filter(|&n| n != 0)
+        .collect();
+    assert_eq!(logged, vec![1, 2, 4, 8, 16, 32, 64, 128, 256, 512]);
+    assert_eq!(count.load(Ordering::Relaxed), 1000);
+    assert_eq!(
+        physics_warning_log_sample("Fatal Error: physics", &count, false),
+        None
+    );
+    assert_eq!(
+        physics_warning_log_sample(PHYSICS_SCRATCH_WARNING, &count, true),
+        Some(1001)
+    );
+}
 
 pub fn engine_stopped() -> bool {
     !STOPPED.swap(true, Ordering::Relaxed)
@@ -165,7 +202,13 @@ pub fn call(
     results: &mut [Val],
 ) -> Result<()> {
     let rt = RT.get().expect("runtime");
-    let n = rt.counts[idx].fetch_add(1, Ordering::Relaxed) + 1;
+    static FAST: LazyLock<bool> =
+        LazyLock::new(|| std::env::var("WGR_FAST_IMPORTS").as_deref() == Ok("1"));
+    let n = if *FAST {
+        0
+    } else {
+        rt.counts[idx].fetch_add(1, Ordering::Relaxed) + 1
+    };
     let name = rt.imports[idx].name.as_str();
     let mem = &rt.mem;
 
@@ -184,7 +227,7 @@ pub fn call(
     }
 
     if name.starts_with("invoke_") {
-        return invoke(&mut caller, params, results);
+        return invoke_mode(&mut caller, params, results, *FAST);
     }
 
     match name {
@@ -348,7 +391,19 @@ pub fn call(
                     .unwrap()
                     .get_or_insert_with(|| line[at + 13..].to_string());
             }
-            eprintln!("[eng] {line}");
+            // A saturated guest scratchpad can issue thousands of identical
+            // synchronous writes. Preserve the exact cumulative count and
+            // all other messages, including fatal errors. This is logging
+            // only; it does not suppress or change the guest physics path.
+            match physics_warning_log_sample(
+                &line,
+                &PHYSICS_SCRATCH_WARNINGS,
+                *VERBOSE_PHYSICS_WARNINGS,
+            ) {
+                Some(0) => {}
+                Some(n) => eprintln!("[eng] {line} (cumulative={n})"),
+                None => eprintln!("[eng] {line}"),
+            }
         }
         "wasm_module_int_js" => set_int(results, int(params, 1)),
         "wasm_has_page_js" => set_int(results, 1),
@@ -387,6 +442,11 @@ pub fn call(
             if name.starts_with("__syscall_") {
                 set_int(results, -52);
             }
+            let n = if *FAST {
+                rt.counts[idx].fetch_add(1, Ordering::Relaxed) + 1
+            } else {
+                n
+            };
             if n <= 3 {
                 let seq = STUB_SEQ.fetch_add(1, Ordering::Relaxed);
                 eprintln!(
@@ -404,17 +464,57 @@ pub fn call(
     Ok(())
 }
 
-fn invoke(caller: &mut Caller<'_, HostState>, params: &[Val], results: &mut [Val]) -> Result<()> {
+#[derive(Clone)]
+pub(crate) struct InvokeCache {
+    table: wasmtime::Table,
+    stack: Option<wasmtime::TypedFunc<(), i64>>,
+}
+
+fn invoke_mode(
+    caller: &mut Caller<'_, HostState>,
+    params: &[Val],
+    results: &mut [Val],
+    fast: bool,
+) -> Result<()> {
     let index = int(params, 0) as u64;
-    let table = caller
-        .get_export("__indirect_function_table")
-        .and_then(|e| e.into_table())
-        .ok_or_else(|| anyhow::anyhow!("no function table"))?;
+    // A Store contains exactly one game instance. Cache export handles only,
+    // never the contents of the indirect table (which can be mutated by Wasm).
+    let cache = if fast {
+        if caller.data().invoke_cache.is_none() {
+            let table = caller
+                .get_export("__indirect_function_table")
+                .and_then(|e| e.into_table())
+                .ok_or_else(|| anyhow::anyhow!("no function table"))?;
+            let stack = caller
+                .get_export("emscripten_stack_get_current")
+                .and_then(|e| e.into_func())
+                .and_then(|f| f.typed::<(), i64>(&*caller).ok());
+            caller.data_mut().invoke_cache = Some(InvokeCache { table, stack });
+        }
+        caller.data().invoke_cache.clone()
+    } else {
+        None
+    };
+    let table = if let Some(c) = &cache {
+        c.table
+    } else {
+        caller
+            .get_export("__indirect_function_table")
+            .and_then(|e| e.into_table())
+            .ok_or_else(|| anyhow::anyhow!("no function table"))?
+    };
     let f = table
         .get(&mut *caller, index)
         .and_then(|r| r.as_func().flatten().cloned())
         .ok_or_else(|| anyhow::anyhow!("invoke: null function index {index}"))?;
-    let sp = export_call(caller, "emscripten_stack_get_current", &[])?;
+    let sp: smallvec::SmallVec<[Val; 1]> =
+        if let Some(stack) = cache.as_ref().and_then(|c| c.stack.as_ref()) {
+            smallvec::smallvec![Val::I64(stack.call(&mut *caller, ())?)]
+        } else {
+            export_call(caller, "emscripten_stack_get_current", &[])?
+                .into_iter()
+                .collect()
+        };
     match f.call(&mut *caller, &params[1..], results) {
         Ok(()) => Ok(()),
         Err(_) if take_longjmp() => {
@@ -427,6 +527,142 @@ fn invoke(caller: &mut Caller<'_, HostState>, params: &[Val], results: &mut [Val
         }
         Err(e) => Err(anyhow::Error::from(e)),
     }
+}
+
+#[cfg(all(test, feature = "jit"))]
+#[test]
+fn cached_invoke_observes_table_changes_and_preserves_longjmp() -> Result<()> {
+    use wasm_encoder as we;
+    let engine = wasmtime::Engine::default();
+    let mut types = we::TypeSection::new();
+    types
+        .ty()
+        .function([we::ValType::I64, we::ValType::I64], [we::ValType::I64]);
+    types.ty().function([we::ValType::I64], [we::ValType::I64]);
+    types.ty().function([], [we::ValType::I64]);
+    types.ty().function([we::ValType::I64], []);
+    types
+        .ty()
+        .function([we::ValType::I64, we::ValType::I32], []);
+    let mut imports = we::ImportSection::new();
+    imports.import("env", "invoke", we::EntityType::Function(0));
+    imports.import("env", "longjmp", we::EntityType::Function(1));
+    imports.import("env", "restore", we::EntityType::Function(3));
+    imports.import("env", "threw", we::EntityType::Function(4));
+    let mut funcs = we::FunctionSection::new();
+    for ty in [1, 1, 2, 1] {
+        funcs.function(ty);
+    }
+    let mut table = we::TableSection::new();
+    table.table(we::TableType {
+        element_type: we::RefType::FUNCREF,
+        minimum: 1,
+        maximum: Some(1),
+        table64: false,
+        shared: false,
+    });
+    let mut exports = we::ExportSection::new();
+    exports.export("__indirect_function_table", we::ExportKind::Table, 0);
+    exports.export("emscripten_stack_get_current", we::ExportKind::Func, 6);
+    exports.export("_emscripten_stack_restore", we::ExportKind::Func, 2);
+    exports.export("setThrew", we::ExportKind::Func, 3);
+    exports.export("alternate", we::ExportKind::Func, 5);
+    exports.export("jump", we::ExportKind::Func, 1);
+    exports.export("run", we::ExportKind::Func, 7);
+    let mut elements = we::ElementSection::new();
+    elements.active(
+        None,
+        &we::ConstExpr::i32_const(0),
+        we::Elements::Functions(std::borrow::Cow::Borrowed(&[4])),
+    );
+    let mut code = we::CodeSection::new();
+    for add in [1, 2] {
+        let mut f = we::Function::new([]);
+        f.instruction(&we::Instruction::LocalGet(0))
+            .instruction(&we::Instruction::I64Const(add))
+            .instruction(&we::Instruction::I64Add)
+            .instruction(&we::Instruction::End);
+        code.function(&f);
+    }
+    let mut f = we::Function::new([]);
+    f.instruction(&we::Instruction::I64Const(123))
+        .instruction(&we::Instruction::End);
+    code.function(&f);
+    let mut f = we::Function::new([]);
+    f.instruction(&we::Instruction::I64Const(0))
+        .instruction(&we::Instruction::LocalGet(0))
+        .instruction(&we::Instruction::Call(0))
+        .instruction(&we::Instruction::End);
+    code.function(&f);
+    let mut wasm = we::Module::new();
+    wasm.section(&types)
+        .section(&imports)
+        .section(&funcs)
+        .section(&table)
+        .section(&exports)
+        .section(&elements)
+        .section(&code);
+    let module = wasmtime::Module::new(&engine, wasm.finish())?;
+    for fast in [false, true, true, false, false, true] {
+        let mut store = wasmtime::Store::new(&engine, HostState::new(0));
+        let mut linker = wasmtime::Linker::new(&engine);
+        linker.func_new(
+            "env",
+            "invoke",
+            wasmtime::FuncType::new(
+                &engine,
+                [wasmtime::ValType::I64, wasmtime::ValType::I64],
+                [wasmtime::ValType::I64],
+            ),
+            move |mut caller, params, results| {
+                results[0] = Val::I64(0);
+                invoke_mode(&mut caller, params, results, fast)
+                    .map_err(wasmtime::Error::from_anyhow)
+            },
+        )?;
+        linker.func_wrap("env", "longjmp", |_: i64| -> wasmtime::Result<i64> {
+            PENDING_LONGJMP.with(|c| c.set(true));
+            Err(wasmtime::Error::msg("fixture longjmp"))
+        })?;
+        linker.func_wrap(
+            "env",
+            "restore",
+            |mut caller: Caller<'_, HostState>, sp: i64| {
+                assert_eq!(sp, 123);
+                caller.data_mut().pthread = 1;
+            },
+        )?;
+        linker.func_wrap(
+            "env",
+            "threw",
+            |mut caller: Caller<'_, HostState>, a: i64, b: i32| {
+                assert_eq!((a, b), (1, 0));
+                assert_eq!(caller.data().pthread, 1);
+                caller.data_mut().pthread = 2;
+            },
+        )?;
+        let instance = linker.instantiate(&mut store, &module)?;
+        let run = instance.get_typed_func::<i64, i64>(&mut store, "run")?;
+        let t = std::time::Instant::now();
+        for n in 0..100_000 {
+            assert_eq!(run.call(&mut store, n)?, n + 1);
+        }
+        eprintln!(
+            "invoke fast={fast} calls=100000 elapsed_ms={:.3}",
+            t.elapsed().as_secs_f64() * 1000.0
+        );
+        let table = instance
+            .get_table(&mut store, "__indirect_function_table")
+            .unwrap();
+        let alternate = instance.get_func(&mut store, "alternate").unwrap();
+        table.set(&mut store, 0, wasmtime::Ref::Func(Some(alternate)))?;
+        assert_eq!(run.call(&mut store, 10)?, 12);
+        let jump = instance.get_func(&mut store, "jump").unwrap();
+        table.set(&mut store, 0, wasmtime::Ref::Func(Some(jump)))?;
+        assert_eq!(run.call(&mut store, 10)?, 0);
+        assert_eq!(store.data().pthread, 2);
+    }
+    Ok(())
 }
 
 const STEP: u64 = 256 << 20;

@@ -180,7 +180,7 @@ pub fn sample() {
                 .get()
                 .map(|at| now.saturating_duration_since(*at).as_millis() as u64);
             emit(
-                json!({"type":"game-fps","payload":{"fps":fps,"frames":frames,"frame_intervals":frame_intervals,"world_elapsed_ms":world_elapsed_ms,"backend":"native","process_working_set_mib":crate::footprint_mb(),"input":crate::input::snapshot(),"io":crate::remote::metrics()}}),
+                json!({"type":"game-fps","payload":{"fps":fps,"frames":frames,"frame_intervals":frame_intervals,"world_elapsed_ms":world_elapsed_ms,"backend":"native","process_working_set_mib":crate::footprint_mb(),"physics_scratch_warnings":crate::host::physics_scratch_warnings(),"render":{"skipped_draws":crate::gpu::SKIPPED_DRAWS.load(Ordering::Relaxed),"pending_pipeline_draws":crate::gpu::PENDING_PIPELINE_DRAWS.load(Ordering::Relaxed),"validation_errors":crate::gpu::VALIDATION_ERRORS.load(Ordering::Relaxed),"live_pipelines":crate::gpu::LIVE_PIPELINES.load(Ordering::Relaxed)},"input":crate::input::snapshot(),"io":crate::remote::metrics()}}),
             );
             *last = Some((now, frames));
         }

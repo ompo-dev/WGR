@@ -1800,57 +1800,113 @@ struct StressProbe {
     started: Option<Instant>,
     last_spawn: Option<Instant>,
     last_burst: Option<Instant>,
-    vehicles: Vec<i32>,
+    vehicles: Vec<StressVehicle>,
     bursts: usize,
+    targeted: usize,
+    formation_ready: Option<Instant>,
+    last_target: Option<Instant>,
     anchor: Option<([f32; 3], f32)>,
+    visible_hold: Duration,
+    consecutive_visible: usize,
     last_observation: Option<Instant>,
     peak_existing: usize,
     peak_on_screen: usize,
     finished: bool,
 }
 
-const STRESS_VEHICLES: usize = 18;
-const STRESS_BURSTS: usize = 36;
+struct StressVehicle {
+    handle: i32,
+    destroyed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StressProfile {
+    Standard,
+    Large,
+}
+
+impl StressProfile {
+    fn parse(value: Option<&str>) -> Option<Self> {
+        match value {
+            Some("1" | "standard") => Some(Self::Standard),
+            Some("3" | "large") => Some(Self::Large),
+            _ => None,
+        }
+    }
+    fn vehicles(self) -> usize {
+        match self {
+            Self::Standard => 18,
+            Self::Large => 54,
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Large => "large",
+        }
+    }
+    fn deadline(self) -> Duration {
+        Duration::from_secs(match self {
+            Self::Standard => 35,
+            Self::Large => 65,
+        })
+    }
+}
 
 // Fixed formation in front of the initial camera, not a moving spawn point.
-// Three columns and six rows keep jets separated during the graphics test.
-fn stress_vehicle_offset(n: usize) -> (f32, f32, f32) {
-    (
-        32.0 + (n / 3) as f32 * 18.0,
-        ((n % 3) as f32 - 1.0) * 14.0,
-        6.0 + (n / 3) as f32 * 3.0,
-    )
+// Six rows in either profile. The large formation widens and moves back
+// to keep the nine columns within the camera rather than stack the jets.
+fn stress_vehicle_offset(profile: StressProfile, n: usize) -> (f32, f32, f32) {
+    let (columns, near, spacing) = match profile {
+        StressProfile::Standard => (3, 40.0, 18.0),
+        StressProfile::Large => (9, 160.0, 22.0),
+    };
+    let row = (n / columns) as f32;
+    let col = (n % columns) as f32 - (columns - 1) as f32 * 0.5;
+    (near + row * 24.0, col * spacing, 8.0 + row * 5.0)
 }
 
 #[cfg(test)]
 #[test]
-fn stress_formation_has_eighteen_distinct_positions() {
-    assert_eq!(STRESS_VEHICLES, 18);
-    assert_eq!(STRESS_BURSTS, 36);
-    let positions: Vec<_> = (0..STRESS_VEHICLES).map(stress_vehicle_offset).collect();
-    for (n, p) in positions.iter().enumerate() {
-        assert!(!positions[..n].contains(p));
+fn stress_profiles_have_distinct_spread_positions_and_triple_load() {
+    assert_eq!(StressProfile::parse(None), None);
+    assert_eq!(StressProfile::parse(Some("0")), None);
+    assert_eq!(
+        StressProfile::parse(Some("1")),
+        Some(StressProfile::Standard)
+    );
+    assert_eq!(StressProfile::parse(Some("3")), Some(StressProfile::Large));
+    assert_eq!(StressProfile::Standard.vehicles(), 18);
+    assert_eq!(
+        StressProfile::Large.vehicles(),
+        StressProfile::Standard.vehicles() * 3
+    );
+    for profile in [StressProfile::Standard, StressProfile::Large] {
+        let positions: Vec<_> = (0..profile.vehicles())
+            .map(|n| stress_vehicle_offset(profile, n))
+            .collect();
+        for (n, &(x, y, z)) in positions.iter().enumerate() {
+            assert!(x > 0.0 && z > 0.0 && y.abs() / x <= 0.6);
+            for &(a, b, c) in &positions[..n] {
+                assert!((x - a).powi(2) + (y - b).powi(2) + (z - c).powi(2) >= 18.0f32.powi(2));
+            }
+        }
     }
 }
 
 fn stress_probe(c: &mut Cmd) {
-    static ENABLED: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var("WGR_TEST_STRESS").as_deref() == Ok("1"));
-    static STATE: Mutex<StressProbe> = Mutex::new(StressProbe {
-        started: None,
-        last_spawn: None,
-        last_burst: None,
-        vehicles: Vec::new(),
-        bursts: 0,
-        anchor: None,
-        last_observation: None,
-        peak_existing: 0,
-        peak_on_screen: 0,
-        finished: false,
+    static CAMERA_ANCHOR: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var("WGR_STRESS_CAMERA_ANCHOR").as_deref() == Ok("1")
     });
-    if !*ENABLED {
+    static PROFILE: std::sync::LazyLock<Option<StressProfile>> = std::sync::LazyLock::new(|| {
+        StressProfile::parse(std::env::var("WGR_TEST_STRESS").ok().as_deref())
+    });
+    static STATE: std::sync::LazyLock<Mutex<StressProbe>> =
+        std::sync::LazyLock::new(|| Mutex::new(StressProbe::default()));
+    let Some(profile) = *PROFILE else {
         return;
-    }
+    };
+    let required = profile.vehicles();
     let mut state = STATE.lock().unwrap();
     if state.finished {
         return;
@@ -1860,26 +1916,70 @@ fn stress_probe(c: &mut Cmd) {
     if elapsed < Duration::from_secs(4) {
         return;
     }
-    if elapsed >= Duration::from_secs(27) {
+    if elapsed >= profile.deadline()
+        || state
+            .last_target
+            .is_some_and(|last| now.duration_since(last) >= Duration::from_secs(10))
+    {
+        let destroyed = state.vehicles.iter().filter(|v| v.destroyed).count();
+        let spawned = state.vehicles.len();
         for vehicle in std::mem::take(&mut state.vehicles) {
-            delete_vehicle(c, vehicle);
+            delete_vehicle(c, vehicle.handle);
         }
         state.finished = true;
         crate::bridge::emit(
-            serde_json::json!({"type":"native_stress_finished","bursts":state.bursts,"peak_existing":state.peak_existing,"peak_on_screen":state.peak_on_screen}),
+            serde_json::json!({"type":"native_stress_finished","profile":profile.name(),"scenario_version":if *CAMERA_ANCHOR {4} else {2},"spawned":spawned,"targeted":state.targeted,"destroyed":destroyed,"bursts":state.bursts,"peak_existing":state.peak_existing,"peak_on_screen":state.peak_on_screen,"visible_hold_ms":state.visible_hold.as_millis() as u64}),
         );
         return;
     }
-    let player = c.i("PlayerPedId", &[]);
-    if !c.exists(player) {
-        return;
-    }
-    let pos = c.v("GetEntityCoords", &[i(player), b(true)]);
-    let yaw = c.v("GetGameplayCamRot", &[i(2)])[2].to_radians();
-    if !pos.iter().all(|v| v.is_finite()) || !yaw.is_finite() {
-        return;
-    }
-    let (pos, yaw) = *state.anchor.get_or_insert((pos, yaw));
+    const MODEL: u32 = 0xb39b0ae6;
+    let (pos, yaw) = if *CAMERA_ANCHOR {
+        if let Some(anchor) = state.anchor {
+            anchor
+        } else {
+            // Anchor only once the model is available, after camera startup.
+            if !model_ready(c, MODEL) {
+                return;
+            }
+            let player = c.i("PlayerPedId", &[]);
+            if !c.exists(player) {
+                return;
+            }
+            let player_pos = c.v("GetEntityCoords", &[i(player), b(true)]);
+            let camera = c.v("GetGameplayCamCoord", &[]);
+            let rotation = c.v("GetGameplayCamRot", &[i(2)]);
+            if !player_pos
+                .iter()
+                .chain(&camera)
+                .chain(&rotation)
+                .all(|v| v.is_finite())
+            {
+                return;
+            }
+            // Keep altitude relative to the player so aircraft remain above
+            // ground. Distances and lateral spacing are unchanged.
+            let anchor = (
+                [camera[0], camera[1], player_pos[2]],
+                rotation[2].to_radians(),
+            );
+            state.anchor = Some(anchor);
+            crate::bridge::emit(
+                serde_json::json!({"type":"native_stress_camera_anchor","camera":camera,"rotation":rotation,"player":player_pos,"profile":profile.name()}),
+            );
+            anchor
+        }
+    } else {
+        let player = c.i("PlayerPedId", &[]);
+        if !c.exists(player) {
+            return;
+        }
+        let pos = c.v("GetEntityCoords", &[i(player), b(true)]);
+        let yaw = c.v("GetGameplayCamRot", &[i(2)])[2].to_radians();
+        if !pos.iter().all(|v| v.is_finite()) || !yaw.is_finite() {
+            return;
+        }
+        *state.anchor.get_or_insert((pos, yaw))
+    };
     let at = |forward: f32, side: f32, height: f32| {
         [
             pos[0] - yaw.sin() * forward + yaw.cos() * side,
@@ -1889,18 +1989,16 @@ fn stress_probe(c: &mut Cmd) {
     };
     // Use the jet verified to exist in this port. An unavailable second
     // model must not prevent the remaining stress vehicles from spawning.
-    const MODEL: u32 = 0xb39b0ae6;
-    if state.vehicles.len() < STRESS_VEHICLES
-        && elapsed < Duration::from_secs(17)
+    if state.vehicles.len() < required
         && state
             .last_spawn
-            .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(250))
+            .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(150))
     {
         let n = state.vehicles.len();
         let model = MODEL;
         if model_ready(c, model) {
             state.last_spawn = Some(now);
-            let (forward, side, height) = stress_vehicle_offset(n);
+            let (forward, side, height) = stress_vehicle_offset(profile, n);
             let position = c.vec_arg(1, at(forward, side, height));
             let vehicle = c.i(
                 "CreateVehicle",
@@ -1913,60 +2011,120 @@ fn stress_probe(c: &mut Cmd) {
                     b(false),
                 ],
             );
-            if c.exists(vehicle) && !state.vehicles.contains(&vehicle) {
-                // Keep the synthetic render workload resident instead of
-                // allowing the explosion probe to remove its own fixtures.
-                // Only test-created entities are affected and deleted below.
+            if c.exists(vehicle) && !state.vehicles.iter().any(|v| v.handle == vehicle) {
+                // Keep the formation stable until each individual detonation.
+                // Protection is removed before the jet is exploded.
+                c.i("SetEntityAsMissionEntity", &[i(vehicle), b(true), b(true)]);
                 c.i("FreezeEntityPosition", &[i(vehicle), b(true)]);
                 c.i("SetEntityInvincible", &[i(vehicle), b(true)]);
-                state.vehicles.push(vehicle);
+                state.vehicles.push(StressVehicle {
+                    handle: vehicle,
+                    destroyed: false,
+                });
                 crate::bridge::emit(
-                    serde_json::json!({"type":"native_stress_vehicle","count":state.vehicles.len(),"model":model}),
+                    serde_json::json!({"type":"native_stress_vehicle","profile":profile.name(),"count":state.vehicles.len(),"handle":vehicle,"model":model}),
                 );
+                if state.vehicles.len() == required && !*CAMERA_ANCHOR {
+                    state.formation_ready = Some(now);
+                }
             }
         }
     }
-    if elapsed >= Duration::from_secs(10)
-        && state.bursts < STRESS_BURSTS
+    if (!*CAMERA_ANCHOR
+        || (state.visible_hold >= Duration::from_secs(6)
+            && state.consecutive_visible >= 7
+            && (state.targeted > 0
+                || state
+                    .last_observation
+                    .is_some_and(|last| now.duration_since(last) < Duration::from_millis(1500)))))
+        && state
+            .formation_ready
+            .is_some_and(|ready| now.duration_since(ready) >= Duration::from_secs(6))
+        && state.targeted < required
         && state
             .last_burst
             .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(333))
     {
         state.last_burst = Some(now);
-        let position = c.vec_arg(
-            1,
-            at(
-                38.0 + (state.bursts % 3) as f32 * 8.0,
-                if state.bursts % 2 == 0 { -10.0 } else { 10.0 },
-                2.0,
-            ),
-        );
-        c.i(
-            "AddExplosion",
-            &[position, i(2), f(1.0), b(true), b(false), f(0.0), b(false)],
-        );
-        state.bursts += 1;
-        crate::bridge::emit(serde_json::json!({"type":"native_stress_burst","count":state.bursts}));
+        let index = state.targeted;
+        let vehicle = state.vehicles[index].handle;
+        // Do not count missing entities as explosions or destroyed vehicles.
+        if c.exists(vehicle) {
+            let position = c.v("GetEntityCoords", &[i(vehicle), b(true)]);
+            if position.iter().all(|v| v.is_finite()) {
+                c.i("SetEntityInvincible", &[i(vehicle), b(false)]);
+                c.i("FreezeEntityPosition", &[i(vehicle), b(false)]);
+                c.i("ExplodeVehicle", &[i(vehicle), b(true), b(false)]);
+                let position = c.vec_arg(1, position);
+                c.i(
+                    "AddExplosion",
+                    &[position, i(2), f(1.0), b(true), b(false), f(0.0), b(false)],
+                );
+                if c.exists(vehicle) && c.i("IsEntityDead", &[i(vehicle), b(false)]) != 0 {
+                    state.vehicles[index].destroyed = true;
+                }
+                state.bursts += 2;
+                crate::bridge::emit(
+                    serde_json::json!({"type":"native_stress_burst","count":state.bursts,"handle":vehicle,"vehicle_explosion":true}),
+                );
+            }
+        }
+        state.targeted += 1;
+        if state.targeted == required {
+            state.last_target = Some(now);
+        }
     }
     if state
         .last_observation
         .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(1))
     {
-        state.last_observation = Some(now);
+        let previous = state.last_observation.replace(now);
         let mut existing = 0;
         let mut on_screen = 0;
-        for &vehicle in &state.vehicles {
-            if c.exists(vehicle) {
+        let mut intact = 0;
+        for vehicle in &mut state.vehicles {
+            if c.exists(vehicle.handle) {
                 existing += 1;
-                if c.i("IsEntityOnScreen", &[i(vehicle)]) != 0 {
+                if c.i("IsEntityDead", &[i(vehicle.handle), b(false)]) != 0 {
+                    vehicle.destroyed = true;
+                } else if !vehicle.destroyed {
+                    intact += 1;
+                }
+                if c.i("IsEntityOnScreen", &[i(vehicle.handle)]) != 0 {
                     on_screen += 1;
                 }
             }
         }
         state.peak_existing = state.peak_existing.max(existing);
         state.peak_on_screen = state.peak_on_screen.max(on_screen);
+        let camera = if *CAMERA_ANCHOR {
+            let position = c.v("GetGameplayCamCoord", &[]);
+            let rotation = c.v("GetGameplayCamRot", &[i(2)]);
+            if state.targeted == 0 {
+                let complete = existing == required && intact == required && on_screen == required;
+                let gap = previous.map(|t| now.duration_since(t));
+                if complete {
+                    if state.consecutive_visible == 0
+                        || gap.is_none_or(|d| d > Duration::from_millis(1500))
+                    {
+                        state.formation_ready = Some(now);
+                        state.consecutive_visible = 1;
+                    } else {
+                        state.consecutive_visible += 1;
+                    }
+                    state.visible_hold = now.duration_since(state.formation_ready.unwrap_or(now));
+                } else {
+                    state.formation_ready = None;
+                    state.visible_hold = Duration::ZERO;
+                    state.consecutive_visible = 0;
+                }
+            }
+            serde_json::json!({"position":position,"rotation":rotation})
+        } else {
+            serde_json::Value::Null
+        };
         crate::bridge::emit(
-            serde_json::json!({"type":"native_stress_observation","existing":existing,"on_screen":on_screen,"bursts":state.bursts}),
+            serde_json::json!({"type":"native_stress_observation","profile":profile.name(),"existing":existing,"intact":intact,"on_screen":on_screen,"bursts":state.bursts,"targeted":state.targeted,"destroyed":state.vehicles.iter().filter(|v| v.destroyed).count(),"camera":camera,"visible_hold_ms":state.visible_hold.as_millis() as u64,"consecutive_visible":state.consecutive_visible}),
         );
     }
 }

@@ -711,9 +711,13 @@ pub fn prepare(support: &Path) -> Result<Option<PathBuf>> {
     let assets = Arc::new(Assets {
         runtime,
         http,
-        cache: RwLock::new(DiskCache::open(
+        cache: RwLock::new(DiskCache::open_with_readers(
             cache_root.clone(),
             safe_cache_budget(support),
+            std::env::var("WGR_DISK_READERS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
         )?),
         hot: Mutex::new(Hot::new(hot_budget())),
         locks: Mutex::new(HashMap::new()),
@@ -1217,7 +1221,7 @@ impl Assets {
         DECODED_BYTES.fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
         let mut first = None;
         let store_started = std::time::Instant::now();
-        let blocks: Vec<(String, &[u8])> = bytes
+        let mut blocks: Vec<(String, &[u8])> = bytes
             .chunks(BLOCK as usize)
             .enumerate()
             .map(|(number, chunk)| {
@@ -1236,6 +1240,15 @@ impl Assets {
             store_started.elapsed().as_nanos() as u64,
             std::sync::atomic::Ordering::Relaxed,
         );
+        // A single verified range already owns its buffer. Move it into
+        // the hot cache instead of allocating and copying a second block.
+        if blocks.len() == 1 && origin == start && bytes.capacity() == bytes.len() {
+            let (block_key, _) = blocks.pop().unwrap();
+            drop(blocks);
+            let data = Arc::new(bytes);
+            self.remember(block_key, data.clone());
+            return Ok(data);
+        }
         for (number, (block_key, chunk)) in blocks.into_iter().enumerate() {
             let at = origin + number as u64 * BLOCK;
             let data = Arc::new(chunk.to_vec());

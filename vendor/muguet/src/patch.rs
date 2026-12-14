@@ -80,8 +80,194 @@ const DRAW_SHARED_INIT: &str = "rage::dlDrawCommandBuffer::Initialise()";
 // An unfamiliar guest must not receive layout-dependent rewrites.
 const DRAW_SHARED_INIT_SHA256: &str =
     "5112bcb514c41f92f2d99bc1ecc3d2e2e4e4b0556a531059cff7ecd9b4dc90ac";
+const DAMAGE_INIT_SHA256: &str = "7e7127613b441d2c50c5d623856bc84312f15308c49c77685037d73e91463134";
+const DAMAGE_OLD_CAPACITY: u16 = 16;
+const DAMAGE_ITEM_BYTES: i64 = 80;
+const DEPENDENCY_BUNDLE_SHA256: &str =
+    "11ca8d2c04c5e843d18ff4aea4899d72c86973c6b031df334e67c446b2ae83e0";
+const DEPENDENCY_ORIGINAL_OBJECT_BYTES: i64 = 84528;
+const DEPENDENCY_ITEM_BYTES: i64 = 160;
+const DEPENDENCY_TARGETS: &[(&str, &str, &[(u64, i64)])] = &[
+    ("CSystem::RenderThreadInit()", "2e8a845462d0f4eddbb6b834ac1d84f41e5ca5259a685cc38b95efc64245f63f", &[(44957, 84528)]),
+    ("rage::dlDrawListMgr::EndCurrentDrawList()", "feedc955de965649349f3cef95fe9cb3a08f51458092ed8abf154748c9541f22", &[(428, 1888)]),
+    ("CopyOffMatrixSet(rage::crSkeleton const&, int&, rage::eSkelMatrixMode, CBaseModelInfo*, bool, unsigned short*, unsigned char, unsigned char, unsigned short, unsigned short, float)", "2af501b8b4ddc4067315185f5c285a764bf292d44473b5ae4fc3fb99506658af", &[(721, 512), (749, 512), (779, 1888)]),
+];
 
 pub const VERSION: u32 = 11;
+
+pub fn dependency_capacity() -> Result<Option<u16>> {
+    match std::env::var("WGR_DRAW_DEPENDENCY_CAPACITY") {
+        Ok(value) => {
+            let n = value
+                .parse::<u16>()
+                .context("invalid WGR_DRAW_DEPENDENCY_CAPACITY")?;
+            anyhow::ensure!(
+                (512..=2048).contains(&n),
+                "WGR_DRAW_DEPENDENCY_CAPACITY must be 512..=2048"
+            );
+            Ok(Some(n))
+        }
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+// Keep every old member at its original offset. Relocate the dependency
+// records to a tail allocation owned by the same object. Producer, consumer,
+// allocation, and both capacity checks must agree; no bounds check removed.
+fn resize_dependency<'a>(
+    i: wasm_encoder::Instruction<'a>,
+    expected: i64,
+    n: u16,
+) -> Option<wasm_encoder::Instruction<'a>> {
+    use wasm_encoder::Instruction as I;
+    match (expected, i) {
+        (84528, I::I64Const(84528)) => Some(I::I64Const(
+            DEPENDENCY_ORIGINAL_OBJECT_BYTES + i64::from(n) * DEPENDENCY_ITEM_BYTES,
+        )),
+        (1888, I::I64Const(1888)) => Some(I::I64Const(DEPENDENCY_ORIGINAL_OBJECT_BYTES)),
+        (512, I::I32Const(512)) => Some(I::I32Const(i32::from(n))),
+        _ => None,
+    }
+}
+
+#[test]
+fn dependency_layout_expands_without_overlapping_existing_members() {
+    use wasm_encoder::Instruction as I;
+    assert_eq!(DEPENDENCY_ORIGINAL_OBJECT_BYTES % 16, 0);
+    let n = 1024;
+    let Some(I::I64Const(end)) = resize_dependency(I::I64Const(84528), 84528, n) else {
+        panic!("allocation")
+    };
+    let Some(I::I64Const(base)) = resize_dependency(I::I64Const(1888), 1888, n) else {
+        panic!("base")
+    };
+    assert_eq!(base, DEPENDENCY_ORIGINAL_OBJECT_BYTES);
+    assert_eq!(end - base, i64::from(n) * 160);
+    assert!(matches!(
+        resize_dependency(I::I32Const(512), 512, n),
+        Some(I::I32Const(1024))
+    ));
+    assert!(resize_dependency(I::Unreachable, 512, n).is_none());
+}
+
+pub fn damage_pool_capacity() -> Result<Option<u16>> {
+    match std::env::var("WGR_DAMAGE_POOL_CAPACITY") {
+        Ok(value) => {
+            let n = value
+                .parse::<u16>()
+                .context("invalid WGR_DAMAGE_POOL_CAPACITY")?;
+            anyhow::ensure!(
+                (DAMAGE_OLD_CAPACITY..=256).contains(&n),
+                "WGR_DAMAGE_POOL_CAPACITY must be 16..=256"
+            );
+            Ok(Some(n))
+        }
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+// The original constructor initializes 16 records and terminates the free
+// list. Retain that initialization, zero the extra allocated records, and
+// link them before publishing the head. The original array destructor frees
+// the same base allocation, and the per-vehicle queue is not enlarged.
+fn extend_damage_pool(f: &mut wasm_encoder::Function, n: u16) {
+    use wasm_encoder::{Instruction as I, MemArg};
+    if n == DAMAGE_OLD_CAPACITY {
+        return;
+    }
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::I64Const(
+        i64::from(DAMAGE_OLD_CAPACITY) * DAMAGE_ITEM_BYTES,
+    ));
+    f.instruction(&I::I64Add);
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::I64Const(
+        i64::from(n - DAMAGE_OLD_CAPACITY) * DAMAGE_ITEM_BYTES,
+    ));
+    f.instruction(&I::MemoryFill(0));
+    for i in DAMAGE_OLD_CAPACITY - 1..n - 1 {
+        f.instruction(&I::LocalGet(0));
+        f.instruction(&I::LocalGet(0));
+        f.instruction(&I::I64Const(i64::from(i + 1) * DAMAGE_ITEM_BYTES));
+        f.instruction(&I::I64Add);
+        f.instruction(&I::I64Store(MemArg {
+            offset: i as u64 * DAMAGE_ITEM_BYTES as u64 + 64,
+            align: 3,
+            memory_index: 0,
+        }));
+    }
+}
+
+#[test]
+fn damage_extension_preserves_original_records_and_allocation_guards() -> Result<()> {
+    use wasm_encoder::{
+        CodeSection, ExportKind, ExportSection, Function, FunctionSection, Instruction as I,
+        MemorySection, MemoryType, Module, TypeSection, ValType,
+    };
+    let mut module = Module::new();
+    let mut types = TypeSection::new();
+    types.ty().function([ValType::I64], []);
+    module.section(&types);
+    let mut functions = FunctionSection::new();
+    functions.function(0);
+    module.section(&functions);
+    let mut memory = MemorySection::new();
+    memory.memory(MemoryType {
+        minimum: 1,
+        maximum: Some(1),
+        memory64: true,
+        shared: false,
+        page_size_log2: None,
+    });
+    module.section(&memory);
+    let mut exports = ExportSection::new();
+    exports.export("memory", ExportKind::Memory, 0);
+    exports.export("extend", ExportKind::Func, 0);
+    module.section(&exports);
+    let mut f = Function::new([]);
+    extend_damage_pool(&mut f, 64);
+    f.instruction(&I::End);
+    let mut code = CodeSection::new();
+    code.function(&f);
+    module.section(&code);
+    let engine = wasmtime::Engine::new(&crate::engine_config())?;
+    let module = wasmtime::Module::new(&engine, module.finish())?;
+    let mut store = wasmtime::Store::new(&engine, ());
+    let instance = wasmtime::Instance::new(&mut store, &module, &[])?;
+    let memory = instance.get_memory(&mut store, "memory").unwrap();
+    let base = 256usize;
+    memory.data_mut(&mut store).fill(0xab);
+    instance
+        .get_typed_func::<i64, ()>(&mut store, "extend")?
+        .call(&mut store, base as i64)?;
+    let data = memory.data(&store);
+    assert!(data[..base + 15 * 80 + 64].iter().all(|b| *b == 0xab));
+    assert!(data[base + 15 * 80 + 72..base + 16 * 80]
+        .iter()
+        .all(|b| *b == 0xab));
+    for i in 15..64 {
+        let at = base + i * 80;
+        let next = u64::from_le_bytes(data[at + 64..at + 72].try_into().unwrap());
+        assert_eq!(
+            next,
+            if i == 63 {
+                0
+            } else {
+                (base + (i + 1) * 80) as u64
+            }
+        );
+        if i >= 16 {
+            assert!(data[at..at + 64]
+                .iter()
+                .chain(&data[at + 72..at + 80])
+                .all(|b| *b == 0));
+        }
+    }
+    assert!(data[base + 64 * 80..].iter().all(|b| *b == 0xab));
+    Ok(())
+}
 
 pub fn draw_shared_capacity() -> Result<Option<u16>> {
     match std::env::var("WGR_DRAW_SHARED_CAPACITY") {
@@ -174,6 +360,8 @@ struct Patcher {
     movie_preload: Option<u32>,
     pool_size: Option<u32>,
     draw_shared: Option<(u32, u16)>,
+    damage_pool: Option<(u32, u16)>,
+    dependency: HashMap<u32, (usize, u16)>,
     exports: Vec<(String, u32)>,
     next_func: u32,
 }
@@ -246,6 +434,84 @@ impl Reencode for Patcher {
     ) -> Result<(), Error<Self::Error>> {
         let index = self.next_func;
         self.next_func += 1;
+        if let Some(&(target, n)) = self.dependency.get(&index) {
+            let (_, fingerprint, replacements) = DEPENDENCY_TARGETS[target];
+            if wgr_core::assets::sha256(func.as_bytes()) != fingerprint {
+                return Err(Error::UserError(anyhow::anyhow!(
+                    "dependency layout fingerprint mismatch"
+                )));
+            }
+            let start = func.range().start;
+            let mut reader = func.get_operators_reader()?;
+            let mut f = self.new_function_with_parsed_locals(&func)?;
+            let mut seen = 0;
+            while !reader.eof() {
+                let offset = reader.original_position() - start;
+                let i = self.parse_instruction(&mut reader)?;
+                let i = if let Some(&(_, expected)) =
+                    replacements.iter().find(|(at, _)| *at == offset)
+                {
+                    seen += 1;
+                    resize_dependency(i, expected, n).ok_or_else(|| {
+                        Error::UserError(anyhow::anyhow!("dependency layout instruction mismatch"))
+                    })?
+                } else {
+                    i
+                };
+                f.instruction(&i);
+            }
+            if seen != replacements.len() {
+                return Err(Error::UserError(anyhow::anyhow!(
+                    "dependency layout replacements missing"
+                )));
+            }
+            code.function(&f);
+            return Ok(());
+        }
+        if let Some((_, n)) = self.damage_pool.filter(|(target, _)| *target == index) {
+            use wasm_encoder::Instruction as I;
+            if wgr_core::assets::sha256(func.as_bytes()) != DAMAGE_INIT_SHA256 {
+                return Err(Error::UserError(anyhow::anyhow!(
+                    "damage pool initializer fingerprint mismatch"
+                )));
+            }
+            let start = func.range().start;
+            let mut f = self.new_function_with_parsed_locals(&func)?;
+            let mut reader = func.get_operators_reader()?;
+            let mut seen = [false; 3];
+            while !reader.eof() {
+                let position = reader.original_position() - start;
+                let i = self.parse_instruction(&mut reader)?;
+                let i = match (position, i) {
+                    (521325, I::I32Const(16)) => {
+                        seen[0] = true;
+                        I::I32Const(i32::from(n))
+                    }
+                    (521330, I::I64Const(1280)) => {
+                        seen[1] = true;
+                        I::I64Const(i64::from(n) * DAMAGE_ITEM_BYTES)
+                    }
+                    (522825, I::I64Const(21489336)) => {
+                        seen[2] = true;
+                        extend_damage_pool(&mut f, n);
+                        I::I64Const(21489336)
+                    }
+                    (_, other) => other,
+                };
+                f.instruction(&i);
+            }
+            if seen != [true; 3] {
+                return Err(Error::UserError(anyhow::anyhow!(
+                    "damage pool initializer positions mismatch"
+                )));
+            }
+            eprintln!(
+                "[patch] damage draw pool 16 -> {n} ({} bytes)",
+                i64::from(n) * DAMAGE_ITEM_BYTES
+            );
+            code.function(&f);
+            return Ok(());
+        }
         if let Some((target, n)) = self.draw_shared.filter(|(target, _)| *target == index) {
             debug_assert_eq!(target, index);
             if wgr_core::assets::sha256(func.as_bytes()) != DRAW_SHARED_INIT_SHA256 {
@@ -500,6 +766,27 @@ pub fn patch(wasm: &[u8], wanted: &[(&str, &str)]) -> Result<Vec<u8>> {
             None => eprintln!("[patch] {func} not found; multiplayer will skip it"),
         }
     }
+    let mut dependency = HashMap::new();
+    if let Some(n) = dependency_capacity()? {
+        // A matching function alone is insufficient: the entire module must
+        // match the audited layout and allocation ownership.
+        anyhow::ensure!(
+            wgr_core::assets::sha256(wasm) == DEPENDENCY_BUNDLE_SHA256,
+            "dependency layout bundle fingerprint mismatch"
+        );
+        for (k, (name, _, _)) in DEPENDENCY_TARGETS.iter().enumerate() {
+            dependency.insert(
+                *by_name
+                    .get(*name)
+                    .context("dependency layout function not found")?,
+                (k, n),
+            );
+        }
+        eprintln!(
+            "[patch] draw dependency capacity 512 -> {n}, tail bytes {}",
+            i64::from(n) * DEPENDENCY_ITEM_BYTES
+        );
+    }
     let mut p = Patcher {
         imported_funcs,
         types,
@@ -519,6 +806,16 @@ pub fn patch(wasm: &[u8], wanted: &[(&str, &str)]) -> Result<Vec<u8>> {
             )),
             None => None,
         },
+        damage_pool: match damage_pool_capacity()? {
+            Some(n) => Some((
+                *by_name
+                    .get("__wasm_call_ctors")
+                    .context("damage pool initializer not found")?,
+                n,
+            )),
+            None => None,
+        },
+        dependency,
         exports,
         next_func: imported_funcs,
     };

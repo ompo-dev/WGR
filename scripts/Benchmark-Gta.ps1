@@ -95,6 +95,8 @@ try {
     $rendererConfig['WGR_DRIVER_PIPELINE_CACHE']=[Environment]::GetEnvironmentVariable('WGR_DRIVER_PIPELINE_CACHE','Process')
     $rendererConfig['WGR_UNIFORM_BELT']=[Environment]::GetEnvironmentVariable('WGR_UNIFORM_BELT','Process')
     $rendererConfig['WGR_DRAW_SHARED_CAPACITY']=[Environment]::GetEnvironmentVariable('WGR_DRAW_SHARED_CAPACITY','Process')
+    $rendererConfig['WGR_DAMAGE_POOL_CAPACITY']=[Environment]::GetEnvironmentVariable('WGR_DAMAGE_POOL_CAPACITY','Process')
+    $rendererConfig['WGR_DRAW_DEPENDENCY_CAPACITY']=[Environment]::GetEnvironmentVariable('WGR_DRAW_DEPENDENCY_CAPACITY','Process')
     $process = Start-Process -FilePath $exe -ArgumentList $arguments -WindowStyle Normal -PassThru
 } finally {
     foreach($key in $savedEnv.Keys) { [Environment]::SetEnvironmentVariable($key,$savedEnv[$key],'Process') }

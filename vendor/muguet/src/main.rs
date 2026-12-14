@@ -528,6 +528,12 @@ fn code_cache(startup: &config::Startup) -> Result<std::path::PathBuf> {
         if let Some(n) = patch::draw_shared_capacity()? {
             ("draw-shared-capacity-v1", n).hash(&mut h);
         }
+        if let Some(n) = patch::damage_pool_capacity()? {
+            ("damage-pool-capacity-v1", n).hash(&mut h);
+        }
+        if let Some(n) = patch::dependency_capacity()? {
+            ("draw-dependency-capacity-v1", n).hash(&mut h);
+        }
         h.finish() as u32
     };
     Ok(startup
@@ -560,6 +566,8 @@ fn load_module(engine: &Engine, startup: &config::Startup) -> Result<Module> {
         let name = e.file_name().to_string_lossy().into_owned();
         if !mp::gameplay_test_enabled()
             && patch::draw_shared_capacity()?.is_none()
+            && patch::damage_pool_capacity()?.is_none()
+            && patch::dependency_capacity()?.is_none()
             && name.starts_with("game-")
             && name.ends_with(".cwasm")
         {

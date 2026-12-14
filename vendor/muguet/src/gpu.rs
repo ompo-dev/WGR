@@ -1999,8 +1999,8 @@ struct State {
     blend: (u32, [f64; 4]),
     dss: (u32, u32),
     rs: u32,
-    viewports: Vec<[f32; 6]>,
-    scissors: Vec<[u32; 4]>,
+    viewports: smallvec::SmallVec<[[f32; 6]; 2]>,
+    scissors: smallvec::SmallVec<[[u32; 4]; 2]>,
 }
 impl State {
     fn new() -> Self {
@@ -2019,8 +2019,8 @@ impl State {
             blend: (0, [1.0; 4]),
             dss: (0, 0),
             rs: 0,
-            viewports: vec![],
-            scissors: vec![],
+            viewports: smallvec::SmallVec::new(),
+            scissors: smallvec::SmallVec::new(),
         }
     }
 }
@@ -2535,7 +2535,7 @@ pub struct Gpu {
     pdirty: bool,
     last_pl: Option<Rc<Pl>>,
     empty_vertex_layout: Rc<LayoutObj>,
-    shader_index: HashMap<String, serde_json::Value>,
+    shader_index: crate::remote::ShaderIndex,
     shader_dir: PathBuf,
     map_programs: HashMap<String, Rc<Program>>,
     warm: std::collections::VecDeque<(u64, Box<str>)>,
@@ -2564,6 +2564,7 @@ pub struct Gpu {
     lighting_waited: HashSet<Vec<i64>>,
     compute: HashMap<String, Option<(ComputePipeline, BindGroupLayout, u64, Rc<Program>)>>,
     bind_groups: FxHashMap<Vec<u64>, (BindGroup, u64, u64)>,
+    uniform_belt: Option<wgpu::util::StagingBelt>,
     ubo_slots: Vec<Vec<Chunk>>,
     ubo_shared: Vec<(Buffer, u64)>,
     ubo_cpu_spares: Vec<Vec<u8>>,
@@ -2794,13 +2795,14 @@ impl Gpu {
             })
             .unwrap_or(TextureFormat::Bgra8Unorm);
         let shader_dir = PathBuf::from(std::env::var("MUGUET_SHADERS").unwrap_or_default());
-        let index_text =
-            std::fs::read_to_string(shader_dir.join("index.json")).unwrap_or_else(|e| {
-                log(&format!("no shader index at {}: {e}", shader_dir.display()));
-                "{}".into()
-            });
-        let shader_index: HashMap<String, serde_json::Value> =
-            serde_json::from_str(&index_text).unwrap_or_default();
+        let shader_index = crate::remote::shader_index().unwrap_or_else(|| {
+            let index_text =
+                std::fs::read_to_string(shader_dir.join("index.json")).unwrap_or_else(|e| {
+                    log(&format!("no shader index at {}: {e}", shader_dir.display()));
+                    "{}".into()
+                });
+            Arc::new(serde_json::from_str(&index_text).unwrap_or_default())
+        });
         log(&format!(
             "shader index: {} entries from {}",
             shader_index.len(),
@@ -2863,6 +2865,8 @@ impl Gpu {
             base,
             mem,
             ring,
+            uniform_belt: (std::env::var("WGR_UNIFORM_BELT").as_deref() == Ok("1"))
+                .then(|| wgpu::util::StagingBelt::new(device.clone(), *UNIFORM_CHUNK_BYTES)),
             device,
             queue,
             adapter,
@@ -3033,6 +3037,11 @@ impl Gpu {
         if self.objs.len() <= i {
             self.objs.resize_with(i + 1, || None);
         }
+        // A derived nearest sampler belongs to the old object generation,
+        // not to the reusable guest ID. Invalidate on replacement as well.
+        if matches!(self.obj(id), Some(Obj::State(_))) {
+            self.nearest.remove(&id);
+        }
         mark_resource_created(&mut self.obj_gen, i);
         self.object_epoch = self.object_epoch.wrapping_add(1);
         // Also handle replacement of an existing texture/view by another
@@ -3110,11 +3119,20 @@ impl Gpu {
     }
 
     fn scoped<T>(&self, what: &str, f: impl FnOnce(&Device) -> T) -> Option<T> {
+        self.scoped_lazy(|| what.to_owned(), f)
+    }
+
+    fn scoped_lazy<T>(
+        &self,
+        what: impl FnOnce() -> String,
+        f: impl FnOnce(&Device) -> T,
+    ) -> Option<T> {
         let scope = self.device.push_error_scope(ErrorFilter::Validation);
         let v = f(&self.device);
         match pollster::block_on(scope.pop()) {
             None => Some(v),
             Some(e) => {
+                let what = what();
                 let msg = format!("{e:?}");
                 log_once(
                     &format!("{what}:{}", &msg[..msg.len().min(160)]),
@@ -3175,7 +3193,7 @@ impl Gpu {
         self.end_pass();
         let phase_start = (*FRAME_PHASES).then(Instant::now);
         let uniform_start = (*PERF_DIAGNOSTICS).then(Instant::now);
-        self.flush_uniforms();
+        let uploads = self.flush_uniforms();
         if *FRAME_PHASES {
             self.frame_phases.upload_us += phase_us(phase_start);
             self.frame_phases.flushes += 1;
@@ -3188,7 +3206,8 @@ impl Gpu {
         } else {
             self.record_resolves()
         };
-        if self.enc.is_some()
+        if uploads.is_some()
+            || self.enc.is_some()
             || !self.sealed_encoders.is_empty()
             || !self.finishing_encoders.is_empty()
         {
@@ -3237,7 +3256,8 @@ impl Gpu {
             }
             let submit_start = (*PERF_DIAGNOSTICS).then(Instant::now);
             let phase_start = (*FRAME_PHASES).then(Instant::now);
-            let idx = self.queue.submit(commands);
+            // Make all uploads visible before the first draw, including early-finished encoders.
+            let idx = self.queue.submit(uploads.into_iter().chain(commands));
             if *FRAME_PHASES {
                 self.frame_phases.submit_us += phase_us(phase_start);
             }
@@ -3667,6 +3687,9 @@ impl Gpu {
         }
         if let Some(o) = self.objs.get_mut(id as usize).and_then(|o| o.take()) {
             match *o {
+                Obj::State(_) => {
+                    self.nearest.remove(&id);
+                }
                 Obj::Tex(t) => {
                     self.bc_live.remove(&id);
                     t.tex.destroy();
@@ -4531,14 +4554,12 @@ impl Gpu {
     }
 
     fn load_map_program(&mut self, hash: &str, stage: u32, pause: bool) -> Option<Rc<Program>> {
-        let rec = self.shader_index.get(hash).cloned();
+        let rec = self.shader_index.get(hash);
         let ok = rec
-            .as_ref()
             .and_then(|r| r.get("ok"))
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         let label = rec
-            .as_ref()
             .map(|r| {
                 format!(
                     "{}::{}",
@@ -4625,7 +4646,6 @@ impl Gpu {
         let info = parse_wgsl(&text);
         let mut consts = None;
         if rec
-            .as_ref()
             .and_then(|r| r.get("consts"))
             .map(|c| !c.is_null() && c != &serde_json::Value::Bool(false))
             .unwrap_or(false)
@@ -5923,7 +5943,8 @@ impl Gpu {
         self.ubo_off += size;
         (self.ubo_chunk, off)
     }
-    fn flush_uniforms(&mut self) {
+    fn flush_uniforms(&mut self) -> Option<CommandBuffer> {
+        let mut copies = None;
         // Only the active slot can have writes: present flushes before
         // rotating slots. Like the browser, skip untouched chunks.
         for c in &mut self.ubo_slots[self.ubo_slot] {
@@ -5931,11 +5952,32 @@ impl Gpu {
                 continue;
             }
             let hi = ((c.hi + 3) & !3).min(c.stage.len() as u64);
-            self.queue
-                .write_buffer(&c.buf, c.base + c.lo, &c.stage[c.lo as usize..hi as usize]);
+            let data = &c.stage[c.lo as usize..hi as usize];
+            if let (Some(belt), Some(size)) =
+                (&mut self.uniform_belt, BufferSize::new(data.len() as u64))
+            {
+                let encoder = copies.get_or_insert_with(|| {
+                    self.device
+                        .create_command_encoder(&CommandEncoderDescriptor {
+                            label: Some("uniform uploads"),
+                        })
+                });
+                belt.write_buffer(encoder, &c.buf, c.base + c.lo, size)
+                    .copy_from_slice(data);
+            } else {
+                self.queue.write_buffer(&c.buf, c.base + c.lo, data);
+            }
             c.lo = u64::MAX;
             c.hi = 0;
         }
+        copies.map(|encoder| {
+            // Map only after this submission completes. Keep each frame slot fenced.
+            self.uniform_belt
+                .as_mut()
+                .unwrap()
+                .finish_and_recall_on_submit(&encoder);
+            encoder.finish()
+        })
     }
 
     /// Queue::write_buffer on a buffer referenced by the current encoder is
@@ -6471,10 +6513,9 @@ impl Gpu {
                         Some(_) if point => {
                             key.push(sid as u64 | 1 << 40);
                             key.push(self.obj_generation(sid));
-                            let words = st.as_ref().unwrap().words.clone();
                             let dev_smp = self.nearest.get(&sid).cloned();
                             dev_smp.unwrap_or_else(|| {
-                                let mut w = words;
+                                let mut w = st.as_ref().unwrap().words.clone();
                                 if let Some(f) = w.first_mut() {
                                     *f &= !0x7f;
                                 }
@@ -6810,7 +6851,7 @@ impl Gpu {
                 dyn_off,
             });
         }
-        let wentries: Vec<BindGroupEntry> = entries
+        let wentries: smallvec::SmallVec<[BindGroupEntry; 8]> = entries
             .iter()
             .map(|(binding, r)| BindGroupEntry {
                 binding: *binding,
@@ -6825,15 +6866,18 @@ impl Gpu {
                 },
             })
             .collect();
-        let perf_start = Instant::now();
-        let bg = self.scoped(&format!("bind group {}", prog.label), |d| {
-            d.create_bind_group(&BindGroupDescriptor {
-                label: None,
-                layout: &bgl.0,
-                entries: &wentries,
-            })
-        })?;
-        if *PERF_DIAGNOSTICS {
+        let perf_start = (*PERF_DIAGNOSTICS).then(Instant::now);
+        let bg = self.scoped_lazy(
+            || format!("bind group {}", prog.label),
+            |d| {
+                d.create_bind_group(&BindGroupDescriptor {
+                    label: None,
+                    layout: &bgl.0,
+                    entries: &wentries,
+                })
+            },
+        )?;
+        if let Some(perf_start) = perf_start {
             self.perf.bind_misses += 1;
             self.perf.bind_group_ms += perf_start.elapsed().as_secs_f64() * 1000.0;
         }
@@ -7799,7 +7843,10 @@ impl Gpu {
             })
         });
         self.pipelines.insert(key, PipeEntry::Done(entry));
-        self.pdirty = true;
+        // A completed job replaces only its Pending entry. last_pl can only
+        // contain a successful, immutable pipeline; a pending draw leaves it
+        // None and already retries on the next draw. Do not invalidate the
+        // active pipeline on every unrelated speculative completion.
     }
 
     fn vs_sig(&self) -> Option<Vec<SigEl>> {

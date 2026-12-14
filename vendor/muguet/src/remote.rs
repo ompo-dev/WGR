@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
-use wgr_core::assets::{sha256, DiskCache};
+use wgr_core::assets::{sha256_file, DiskCache};
 use wgr_core::security::{rooted_file, safe_relative, HttpClient, NetworkPolicy};
 
 const DISK_BUDGET: u64 = 6 << 30;
@@ -16,7 +16,8 @@ const BLOCK: u64 = 128 << 10;
 const FETCH_WINDOW: u64 = 1 << 20;
 const BOOT_PREFETCH_BUDGET: u64 = 64 << 20;
 const BUILD: &str = "8b0b5899ed";
-const SHADER_INDEX_REFRESH: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+const METADATA_LIMIT: usize = 8 << 20;
+const METADATA_REFRESH: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
 fn cache_budget_for_free_space(free_bytes: u64) -> u64 {
     MIN_DISK_BUDGET
@@ -97,64 +98,6 @@ fn bootset_valid(value: &Value) -> bool {
     })
 }
 
-fn refresh_data_metadata(
-    runtime: &tokio::runtime::Runtime,
-    http: &HttpClient,
-    directory: &Path,
-    filename: &str,
-    url: &str,
-    validate: fn(&Value) -> bool,
-) -> Result<Value> {
-    let path = directory.join(filename);
-    let marker = directory.join(format!("{filename}.source"));
-    let old = std::fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .filter(validate);
-    let source_matches = std::fs::read_to_string(&marker)
-        .ok()
-        .is_some_and(|source| source == url);
-    let fresh = std::fs::metadata(&path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|time| time.elapsed().ok())
-        .is_some_and(|age| age < SHADER_INDEX_REFRESH);
-    if old.is_some() && source_matches && fresh {
-        return Ok(old.unwrap());
-    }
-    let latest = runtime.block_on(http.get(url, 8 << 20)).and_then(|reply| {
-        ensure!(reply.status.is_success(), "Metadados HTTP {}", reply.status);
-        let parsed: Value = serde_json::from_slice(&reply.body)?;
-        ensure!(validate(&parsed), "Metadados inválidos de {url}");
-        Ok((reply.body, parsed))
-    });
-    match latest {
-        Ok((body, parsed)) => {
-            if old.as_ref() != Some(&parsed) || !source_matches {
-                if path.is_file() {
-                    let backup = directory.join(format!("{filename}.previous"));
-                    if !backup.exists() {
-                        let _ = std::fs::copy(&path, &backup);
-                    }
-                }
-                let temp = directory.join(format!("{filename}.partial"));
-                std::fs::write(&temp, body)?;
-                std::fs::rename(&temp, &path)?;
-                eprintln!("[native-assets] refreshed {filename} from {url}");
-            }
-            std::fs::write(marker, url)?;
-            Ok(parsed)
-        }
-        Err(error) if source_matches && old.is_some() => {
-            eprintln!("[native-assets] {filename}: offline validated cache: {error}");
-            Ok(old.unwrap())
-        }
-        Err(error) => Err(error.context(format!(
-            "{filename}: catálogo local pertence a outra origem; versão v2 requer sincronização inicial"
-        ))),
-    }
-}
-
 fn shader_index_valid(index: &Value) -> bool {
     index.is_object()
         && index["_packs"]
@@ -162,79 +105,156 @@ fn shader_index_valid(index: &Value) -> bool {
             .is_some_and(|packs| packs.len() <= 1024)
 }
 
-/// Maintain one bounded, browser-build-matched shader catalog. An old index
-/// from the previous hostname can omit shaders the Chromium port already
-/// knows about (including ped skin/deferred and SSAO passes). Offline launch
-/// keeps the last validated catalog; no unchecked download replaces it.
-fn refresh_shader_index(
-    runtime: &tokio::runtime::Runtime,
-    http: &HttpClient,
-    directory: &Path,
-    base: &str,
-) -> Result<Value> {
-    let path = directory.join("index.json");
-    let source_marker = directory.join("index.source");
-    let old = std::fs::read(&path)
-        .ok()
-        .and_then(|body| serde_json::from_slice::<Value>(&body).ok())
-        .filter(shader_index_valid);
-    let same_origin = std::fs::read_to_string(&source_marker)
-        .ok()
-        .is_some_and(|source| source == base);
-    let recent = std::fs::metadata(&path)
-        .and_then(|metadata| metadata.modified())
-        .ok()
-        .and_then(|modified| modified.elapsed().ok())
-        .is_some_and(|age| age < SHADER_INDEX_REFRESH);
-    if old.is_some() && same_origin && recent {
-        return Ok(old.unwrap());
+enum Catalog {
+    Manifest,
+    Bootset,
+    Shaders,
+}
+
+fn read_limited(path: &Path, limit: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    if size > limit as u64 {
+        return None;
     }
-    let result = runtime
-        .block_on(http.get(&format!("{base}index.json"), 8 << 20))
-        .and_then(|reply| {
-            ensure!(
-                reply.status.is_success(),
-                "HTTP {} for shader index",
-                reply.status
-            );
-            let updated: Value = serde_json::from_slice(&reply.body)?;
-            ensure!(
-                shader_index_valid(&updated),
-                "Índice de shaders remoto inválido"
-            );
-            Ok((reply.body, updated))
+    let mut bytes = Vec::with_capacity(size as usize);
+    file.take(limit as u64 + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() <= limit).then_some(bytes)
+}
+
+impl Catalog {
+    /// Maintain one bounded, browser-build-matched shader catalog. An old index
+    /// from the previous hostname can omit shaders the Chromium port already
+    /// knows about (including ped skin/deferred and SSAO passes). Offline launch
+    /// keeps the last validated catalog; no unchecked download replaces it.
+    fn load(
+        &self,
+        directory: &Path,
+        source: &str,
+        download: impl FnOnce(&str) -> Result<Vec<u8>>,
+    ) -> Result<Value> {
+        let (filename, marker, backup, validate): (_, _, _, fn(&Value) -> bool) = match self {
+            Self::Manifest => (
+                "manifest.json",
+                "manifest.json.source",
+                "manifest.json.previous",
+                manifest_valid,
+            ),
+            Self::Bootset => (
+                "bootset.json",
+                "bootset.json.source",
+                "bootset.json.previous",
+                bootset_valid,
+            ),
+            Self::Shaders => (
+                "index.json",
+                "index.source",
+                "index.previous.json",
+                shader_index_valid,
+            ),
+        };
+        let path = directory.join(filename);
+        let marker = directory.join(marker);
+        let same_source = read_limited(&marker, source.len()).as_deref() == Some(source.as_bytes());
+        let old = if same_source {
+            read_limited(&path, METADATA_LIMIT)
+        } else {
+            None
+        };
+        let parse = |bytes: &[u8]| -> Result<Value> {
+            let parsed: Value = serde_json::from_slice(bytes)?;
+            ensure!(validate(&parsed), "Metadados inválidos em {filename}");
+            Ok(parsed)
+        };
+        // O marcador registra a última confirmação, mesmo se o JSON não mudou.
+        let fresh = std::fs::metadata(&marker)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|time| time.elapsed().ok())
+            .is_some_and(|age| age < METADATA_REFRESH);
+        if fresh {
+            if let Some(Ok(parsed)) = old.as_deref().map(parse) {
+                return Ok(parsed);
+            }
+        }
+        let latest = match self {
+            Self::Shaders => download(&format!("{source}index.json")),
+            _ => download(source),
+        }
+        .and_then(|body| {
+            ensure!(body.len() <= METADATA_LIMIT, "Catálogo excede 8 MiB");
+            let parsed = parse(&body)?;
+            Ok((body, parsed))
         });
-    match result {
-        Ok((body, updated)) => {
-            if old.as_ref() != Some(&updated) {
-                if path.exists() {
-                    let backup = directory.join("index.previous.json");
-                    if !backup.exists() {
-                        let _ = std::fs::copy(&path, &backup);
-                    }
+        let (body, parsed) = match latest {
+            Ok(pair) => pair,
+            Err(error) => {
+                if let Some(Ok(parsed)) = old.as_deref().map(parse) {
+                    eprintln!("[native-assets] {filename}: offline validated cache: {error}");
+                    return Ok(parsed);
                 }
-                let temporary = directory.join("index.partial");
-                std::fs::write(&temporary, body)?;
-                std::fs::rename(&temporary, &path)?;
-                eprintln!(
-                    "[native-assets] shader catalog refreshed: {} records",
-                    updated.as_object().map(|x| x.len()).unwrap_or(0)
-                );
+                return Err(error.context(format!(
+                    "{filename} indisponível sem cache válido desta origem"
+                )));
             }
-            let _ = std::fs::write(&source_marker, base);
-            Ok(updated)
-        }
-        Err(error) => {
-            if let Some(old) = old.filter(|_| same_origin) {
-                eprintln!("[native-assets] shader catalog refresh unavailable ({error}); using validated offline copy");
-                Ok(old)
-            } else {
-                Err(error.context(
-                    "Catálogo de shaders indisponível para esta origem; não misturar versões",
-                ))
+        };
+        if old.as_deref() != Some(body.as_slice()) {
+            let backup = directory.join(backup);
+            if path.is_file() && !backup.exists() {
+                let _ = std::fs::copy(&path, &backup);
             }
+            let temp = directory.join(format!("{filename}.partial"));
+            std::fs::write(&temp, body)?;
+            // Uma falha entre as duas gravações não pode associar bytes à origem anterior.
+            if !same_source && marker.exists() {
+                std::fs::write(&marker, [])?;
+            }
+            std::fs::rename(&temp, &path)?;
+            eprintln!("[native-assets] atualizado {filename}");
         }
+        std::fs::write(marker, source)?;
+        Ok(parsed)
     }
+}
+
+fn unpack_manifest(mut manifest: Value) -> Result<(String, Vec<(String, u64)>)> {
+    let version = manifest["version"]
+        .as_str()
+        .context("Versão dos dados ausente")?
+        .to_owned();
+    let files = manifest["files"]
+        .as_array_mut()
+        .context("Manifesto sem arquivos")?;
+    let mut entries = Vec::with_capacity(files.len());
+    for file in files {
+        let size = file[1].as_u64().context("Tamanho de arquivo inválido")?;
+        let Value::String(path) = file[0].take() else {
+            anyhow::bail!("Nome de arquivo inválido");
+        };
+        entries.push((path, size));
+    }
+    Ok((version, entries))
+}
+
+fn archive_headers(files: &[(String, u64)], bootset: &Value) -> Vec<(usize, bool)> {
+    let boot_paths: HashSet<_> = bootset
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| row[0].as_str())
+        .collect();
+    let archives = files
+        .iter()
+        .enumerate()
+        .filter(|(_, (path, size))| *size > 0 && path.ends_with(".rpf"))
+        .map(|(id, (path, _))| (id, boot_paths.contains(path.as_str())));
+    archives
+        .clone()
+        .filter(|(_, priority)| *priority)
+        .chain(archives.filter(|(_, priority)| !priority))
+        .take(2048)
+        .collect()
 }
 
 fn fetch_window(start: u64, size: u64) -> (u64, u64) {
@@ -354,6 +374,107 @@ mod tests {
     }
 
     #[test]
+    fn catalog_refresh_renews_unchanged_data_and_only_falls_back_for_the_same_source() -> Result<()>
+    {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("wgr-catalog-{}", std::process::id()));
+        fs::create_dir(&root)?;
+        let source = "https://fixture.invalid/";
+        let stale = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        for (catalog, filename, marker, data) in [
+            (
+                Catalog::Manifest,
+                "manifest.json",
+                "manifest.json.source",
+                serde_json::json!({"version":"1","files":[["a.rpf",8]]}),
+            ),
+            (
+                Catalog::Bootset,
+                "bootset.json",
+                "bootset.json.source",
+                serde_json::json!([["a.rpf", [[0, 7]]]]),
+            ),
+            (
+                Catalog::Shaders,
+                "index.json",
+                "index.source",
+                serde_json::json!({"_packs":[]}),
+            ),
+        ] {
+            let path = root.join(filename);
+            let marker = root.join(marker);
+            let body = serde_json::to_vec(&data)?;
+            fs::write(&path, &body)?;
+            fs::write(&marker, source)?;
+            for file in [&path, &marker] {
+                fs::File::options()
+                    .write(true)
+                    .open(file)?
+                    .set_modified(stale)?;
+            }
+            let mut requests = 0;
+            for _ in 0..3 {
+                let actual = catalog.load(&root, source, |url| {
+                    requests += 1;
+                    assert_eq!(
+                        url,
+                        if filename == "index.json" {
+                            "https://fixture.invalid/index.json"
+                        } else {
+                            source
+                        }
+                    );
+                    Ok(body.clone())
+                })?;
+                assert_eq!(actual, data);
+            }
+            assert_eq!(requests, 1);
+            assert_eq!(fs::metadata(&path)?.modified()?, stale);
+            assert!(catalog
+                .load(&root, "https://other.invalid/", |_| anyhow::bail!(
+                    "offline"
+                ))
+                .is_err());
+            fs::File::options()
+                .write(true)
+                .open(&marker)?
+                .set_modified(stale)?;
+            assert_eq!(catalog.load(&root, source, |_| Ok(b"{}".to_vec()))?, data);
+            assert_eq!(fs::metadata(&marker)?.modified()?, stale);
+            assert_eq!(fs::read(&path)?, body);
+            fs::write(&path, b"{}")?;
+            assert!(catalog
+                .load(&root, source, |_| anyhow::bail!("offline"))
+                .is_err());
+        }
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn header_priority_preserves_manifest_ids_and_limits_speculation() -> Result<()> {
+        let manifest = serde_json::json!({
+            "version": "test",
+            "files": [["first.rpf", 1, 42], ["empty.rpf", 0], ["meta.xml", 2], ["boot.rpf", 3]]
+        });
+        assert!(manifest_valid(&manifest));
+        let (version, mut files) = unpack_manifest(manifest)?;
+        assert_eq!(version, "test");
+        assert_eq!(files[2], ("meta.xml".to_owned(), 2));
+        let boot = serde_json::json!([["boot.rpf", []], ["last.rpf", []]]);
+        assert_eq!(archive_headers(&files, &boot), [(3, true), (0, false)]);
+        files.extend((0..2050).map(|i| (format!("{i}.rpf"), 1)));
+        files.push(("last.rpf".into(), 2));
+        let headers = archive_headers(&files, &boot);
+        assert_eq!(headers.len(), 2048);
+        assert_eq!(
+            headers[..3],
+            [(3, true), (files.len() - 1, true), (0, false)]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn groups_adjacent_blocks_in_one_bounded_window() {
         assert_eq!(fetch_window(0, 3 << 20), (0, 1 << 20));
         assert_eq!(fetch_window(128 << 10, 3 << 20), (0, 1 << 20));
@@ -422,6 +543,26 @@ mod tests {
     }
 
     #[test]
+    fn hot_cache_releases_spare_capacity_and_charges_retained_buffers() {
+        let mut bytes = Vec::with_capacity(1 << 20);
+        bytes.resize(600_000, 7);
+        let block = hot_block(bytes);
+        assert_eq!(block.len(), 600_000);
+        assert_eq!(block.capacity(), block.len());
+        assert!(block.iter().all(|&byte| byte == 7));
+
+        let mut cache = Hot::new(block.len());
+        cache.insert("packed".into(), block);
+        let mut padded = Vec::with_capacity(8);
+        padded.push(9);
+        cache.insert("padded".into(), Arc::new(padded));
+        assert!(cache.get("packed").is_none());
+        assert_eq!(cache.bytes, 8);
+        cache.insert("padded".into(), hot_block(vec![3]));
+        assert_eq!(cache.bytes, 1);
+    }
+
+    #[test]
     fn newest_hot_block_needs_no_lru_mutation() {
         let mut cache = Hot::new(4);
         cache.insert("a".into(), Arc::new(vec![1, 2]));
@@ -434,6 +575,20 @@ mod tests {
         cache.insert("c".into(), Arc::new(vec![5, 6]));
         assert!(cache.get("b").is_none());
         assert_eq!(cache.bytes, 4);
+    }
+
+    #[test]
+    fn republishing_same_block_preserves_accounting_and_refreshes_recency() {
+        let mut cache = Hot::new(4);
+        let block = Arc::new(vec![1, 2]);
+        cache.insert("a".into(), Arc::clone(&block));
+        cache.insert("b".into(), Arc::new(vec![3, 4]));
+        cache.insert("a".into(), Arc::clone(&block));
+        assert_eq!(cache.bytes, 4);
+        assert_eq!(cache.entries.len(), cache.oldest.len());
+        cache.insert("c".into(), Arc::new(vec![5, 6]));
+        assert!(cache.get("b").is_none());
+        assert!(Arc::ptr_eq(&cache.get("a").unwrap(), &block));
     }
 
     #[test]
@@ -539,6 +694,13 @@ fn allow_hint(low: bool, active: usize, pending: usize, low_pending: usize) -> b
 fn hint_recently_satisfied(since: Option<&std::time::Instant>, now: std::time::Instant) -> bool {
     since.is_some_and(|last| now.saturating_duration_since(*last) < HINT_RECENT_TTL)
 }
+
+fn hot_block(mut bytes: Vec<u8>) -> Arc<Vec<u8>> {
+    // Libera a folga de leituras e descompressões antes de compartilhar o bloco.
+    bytes.shrink_to_fit();
+    Arc::new(bytes)
+}
+
 struct Hot {
     entries: HashMap<Arc<str>, (Arc<Vec<u8>>, u64)>,
     oldest: BTreeMap<u64, Arc<str>>,
@@ -575,42 +737,85 @@ impl Hot {
     }
 
     fn insert(&mut self, key: String, data: Arc<Vec<u8>>) {
-        if data.len() > self.budget {
+        if data.capacity() > self.budget {
+            return;
+        }
+        // Re-publishing the identical immutable block only refreshes its LRU.
+        if self
+            .entries
+            .get(key.as_str())
+            .is_some_and(|(old, _)| Arc::ptr_eq(old, &data))
+        {
+            self.get(key.as_str());
             return;
         }
         if let Some((old, age)) = self.entries.remove(key.as_str()) {
-            self.bytes -= old.len();
+            self.bytes -= old.capacity();
             self.oldest.remove(&age);
         }
-        while self.bytes + data.len() > self.budget {
+        while self.bytes + data.capacity() > self.budget {
             let Some((_, victim)) = self.oldest.pop_first() else {
                 break;
             };
             if let Some((old, _)) = self.entries.remove(victim.as_ref()) {
-                self.bytes -= old.len();
+                self.bytes -= old.capacity();
             }
         }
         self.clock = self.clock.saturating_add(1);
-        self.bytes += data.len();
+        self.bytes += data.capacity();
         let key: Arc<str> = key.into();
         self.oldest.insert(self.clock, key.clone());
         self.entries.insert(key, (data, self.clock));
     }
 }
+fn key_lock(locks: &Mutex<HashMap<String, Weak<Mutex<()>>>>, key: &str) -> Arc<Mutex<()>> {
+    let mut locks = locks.lock().unwrap();
+    if let Some(lock) = locks.get(key).and_then(Weak::upgrade) {
+        return lock;
+    }
+    if locks.len() >= 1024 {
+        locks.retain(|_, lock| lock.strong_count() != 0);
+    }
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(key.to_owned(), Arc::downgrade(&lock));
+    lock
+}
+
+#[test]
+fn exact_disk_locks_coalesce_only_matching_keys() {
+    let locks = Mutex::new(HashMap::new());
+    let a = key_lock(&locks, "block-a");
+    let same = key_lock(&locks, "block-a");
+    let other = key_lock(&locks, "block-b");
+    assert!(Arc::ptr_eq(&a, &same));
+    assert!(!Arc::ptr_eq(&a, &other));
+    let _held = a.lock().unwrap();
+    assert!(same.try_lock().is_err());
+    assert!(other.try_lock().is_ok());
+    for i in 0..2048 {
+        drop(key_lock(&locks, &format!("expired-{i}")));
+    }
+    assert!(locks.lock().unwrap().len() <= 1024);
+    assert!(Arc::ptr_eq(&a, &key_lock(&locks, "block-a")));
+}
+
+pub type ShaderIndex = Arc<serde_json::Map<String, Value>>;
+
 struct Assets {
     runtime: tokio::runtime::Runtime,
     http: HttpClient,
     cache: RwLock<DiskCache>,
     hot: Mutex<Hot>,
     locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
-    disk_reads: [Mutex<()>; 256],
+    disk_reads: Mutex<HashMap<String, Weak<Mutex<()>>>>,
     prefetching: Mutex<HashSet<String>>,
     hinting: Mutex<HashMap<String, bool>>,
     recent_hints: Mutex<HashMap<String, std::time::Instant>>,
     hint_slots: tokio::sync::Semaphore,
     background: rayon::ThreadPool,
     network: tokio::sync::Semaphore,
-    index: Value,
+    index: ShaderIndex,
+    files: Vec<(String, u64)>,
     data_base: String,
     shader_base: String,
     version: String,
@@ -629,13 +834,14 @@ pub fn prepare(support: &Path) -> Result<Option<PathBuf>> {
         descriptor["format"] == "wgr.port.v1" && descriptor["abi"] == "emscripten-rage64-v1",
         "ABI de port incompatível"
     );
+    const MAX_WASM_BYTES: u64 = 256 << 20;
     let wasm = PathBuf::from(std::env::var_os("WGR_WASM_FILE").context("Binário do port ausente")?);
     ensure!(
-        std::fs::metadata(&wasm)?.len() <= 256 << 20,
+        std::fs::metadata(&wasm)?.len() <= MAX_WASM_BYTES,
         "Binário excede 256 MiB"
     );
     ensure!(
-        sha256(&std::fs::read(&wasm)?)
+        sha256_file(&wasm, MAX_WASM_BYTES)?
             == descriptor["binary"]["sha256"]
                 .as_str()
                 .context("SHA-256 ausente")?,
@@ -675,36 +881,20 @@ pub fn prepare(support: &Path) -> Result<Option<PathBuf>> {
         .as_str()
         .context("Manifesto dos dados ausente")?;
     http.policy.validate(manifest_url)?;
-    let manifest = refresh_data_metadata(
-        &runtime,
-        &http,
-        &data_dir,
-        "manifest.json",
-        manifest_url,
-        manifest_valid,
-    )?;
+    let download = |url: &str| -> Result<Vec<u8>> {
+        let reply = runtime.block_on(http.get(url, METADATA_LIMIT))?;
+        ensure!(reply.status.is_success(), "Metadados HTTP {}", reply.status);
+        Ok(reply.body)
+    };
+    let manifest = Catalog::Manifest.load(&data_dir, manifest_url, download)?;
+    let (version, files) = unpack_manifest(manifest)?;
     let bootset_url = format!("{data_base}bootset.json");
     http.policy.validate(&bootset_url)?;
-    let bootset = refresh_data_metadata(
-        &runtime,
-        &http,
-        &data_dir,
-        "bootset.json",
-        &bootset_url,
-        bootset_valid,
-    )?;
-    let index = refresh_shader_index(&runtime, &http, &shader_dir, &shader_base)?;
-    ensure!(
-        index.is_object() && index.get("_packs").is_some(),
-        "Índice de shaders inválido"
-    );
-    let files = manifest["files"]
-        .as_array()
-        .context("Manifesto sem arquivos")?;
-    ensure!(files.len() <= 100_000, "Manifesto excessivo");
-    for file in files {
-        safe_relative(file[0].as_str().context("Nome de arquivo inválido")?)?;
-    }
+    let bootset = Catalog::Bootset.load(&data_dir, &bootset_url, download)?;
+    let Value::Object(index) = Catalog::Shaders.load(&shader_dir, &shader_base, download)? else {
+        anyhow::bail!("Índice de shaders inválido");
+    };
+    let index = Arc::new(index);
     std::env::set_var("MUGUET_DATA", &data_dir);
     std::env::set_var("MUGUET_SHADERS", &shader_dir);
     let cache_root = support.join("asset-cache");
@@ -712,7 +902,7 @@ pub fn prepare(support: &Path) -> Result<Option<PathBuf>> {
         runtime,
         http,
         cache: RwLock::new(DiskCache::open_with_readers(
-            cache_root.clone(),
+            cache_root,
             safe_cache_budget(support),
             std::env::var("WGR_DISK_READERS")
                 .ok()
@@ -721,7 +911,7 @@ pub fn prepare(support: &Path) -> Result<Option<PathBuf>> {
         )?),
         hot: Mutex::new(Hot::new(hot_budget())),
         locks: Mutex::new(HashMap::new()),
-        disk_reads: std::array::from_fn(|_| Mutex::new(())),
+        disk_reads: Mutex::new(HashMap::new()),
         prefetching: Mutex::new(HashSet::new()),
         hinting: Mutex::new(HashMap::new()),
         recent_hints: Mutex::new(HashMap::new()),
@@ -734,10 +924,8 @@ pub fn prepare(support: &Path) -> Result<Option<PathBuf>> {
         index,
         data_base,
         shader_base,
-        version: manifest["version"]
-            .as_str()
-            .context("Versão dos dados ausente")?
-            .to_string(),
+        version,
+        files,
     });
     ASSETS
         .set(assets.clone())
@@ -754,10 +942,10 @@ pub fn prepare(support: &Path) -> Result<Option<PathBuf>> {
         eprintln!(
             "[native-assets] v2: shader and boot data stream on demand via bounded HTTP ranges"
         );
-        assets.prewarm_archive_headers(files, &bootset);
+        assets.prewarm_archive_headers(&bootset);
     } else {
-        assets.prewarm_shaders(files)?;
-        assets.prewarm_boot(files, &data_dir.join("bootset.json"))?;
+        assets.prewarm_shaders()?;
+        assets.prewarm_boot(bootset)?;
     }
     Ok(Some(wasm))
 }
@@ -783,35 +971,21 @@ pub fn configure_budget(support: &Path, wasm: &Path) -> Result<()> {
     // diagnostic counters while background I/O was warming archive headers.
     assets.cache.write().unwrap().set_limit(budget);
     eprintln!(
-        "[native-assets] cache total <= {} GiB; dados <= {} MiB; RAM de transporte <= 48 MiB",
-        total_budget >> 30,
-        budget >> 20
+        "[native-assets] orçamento total de {} MiB, dados de até {} MiB e cache em RAM de até {} MiB",
+        total_budget >> 20,
+        budget >> 20,
+        assets.hot.lock().unwrap().budget >> 20
     );
     Ok(())
 }
 
 impl Assets {
-    fn prewarm_archive_headers(self: &Arc<Self>, files: &[Value], bootset: &Value) {
+    fn prewarm_archive_headers(self: &Arc<Self>, bootset: &Value) {
         // GTA mounts thousands of archives by first reading just 16 bytes.
         // Prefer bootset archives, which are actually requested during the
         // initial load. Limit background I/O to two workers so it cannot
         // saturate the 30 live streaming lanes with distant archive headers.
-        let boot_paths: HashSet<String> = bootset
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|row| row[0].as_str().map(str::to_string))
-            .collect();
-        let mut archives: Vec<(String, u64)> = files
-            .iter()
-            .filter_map(|file| {
-                let path = file[0].as_str()?;
-                let size = file[1].as_u64()?;
-                (size > 0 && path.ends_with(".rpf")).then(|| (path.to_string(), size))
-            })
-            .collect();
-        archives.sort_by_key(|(path, _)| !boot_paths.contains(path));
-        archives.truncate(2048);
+        let archives = archive_headers(&self.files, bootset);
         let count = archives.len();
         let archives = Arc::new(archives);
         let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -823,24 +997,23 @@ impl Assets {
             let done = Arc::clone(&done);
             let failures = Arc::clone(&failures);
             let skipped = Arc::clone(&skipped);
-            let boot_paths = boot_paths.clone();
             self.background.spawn(move || {
-                for (path, size) in archives.iter().skip(worker).step_by(HEADER_PREFETCH_WORKERS) {
+                for &(id, priority) in archives.iter().skip(worker).step_by(HEADER_PREFETCH_WORKERS) {
                     // An unrelated archive must not compete with urgent model
                     // and texture requests when the engine is saturated.
-                    if !boot_paths.contains(path)
+                    if !priority
                         && LIVE_IO_ACTIVE.load(std::sync::atomic::Ordering::Acquire) >= 16
                     {
                         skipped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         continue;
                     }
-                    let url = format!("{}{path}?v={}", assets.data_base, assets.version);
-                    if assets.data_block(path, *size, 0, &url, false).is_err() {
+                    let (path, size) = &assets.files[id];
+                    if assets.data_block(path, *size, 0, false).is_err() {
                         failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                     let ready = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                    if ready % 256 == 0 || ready == count {
+                    if ready.is_multiple_of(256) || ready == count {
                         eprintln!("[native-assets] archive headers {ready}/{count}");
                     }
                 }
@@ -875,13 +1048,14 @@ impl Assets {
         );
         Ok(())
     }
-    fn prewarm_boot(&self, files: &[Value], path: &Path) -> Result<()> {
+    fn prewarm_boot(&self, bootset: Value) -> Result<()> {
         use rayon::prelude::*;
-        let boot: Vec<(String, Vec<(u64, u64)>)> = serde_json::from_slice(&std::fs::read(path)?)?;
+        let boot: Vec<(String, Vec<(u64, u64)>)> = serde_json::from_value(bootset)?;
         ensure!(boot.len() <= 100_000, "Boot set excessivo");
-        let sizes: HashMap<_, _> = files
+        let sizes: HashMap<_, _> = self
+            .files
             .iter()
-            .filter_map(|f| Some((f[0].as_str()?.to_string(), f[1].as_u64()?)))
+            .map(|(name, size)| (name.as_str(), *size))
             .collect();
         let mut batches = Vec::new();
         let mut batch = Vec::new();
@@ -890,7 +1064,7 @@ impl Assets {
         let mut range_bytes = 0;
         for (name, mut spans) in boot {
             safe_relative(&name)?;
-            let Some(&size) = sizes.get(&name) else {
+            let Some(&size) = sizes.get(name.as_str()) else {
                 continue;
             };
             if size == 0 {
@@ -967,34 +1141,36 @@ impl Assets {
         })?;
         let completed = std::sync::atomic::AtomicUsize::new(0);
         self.background.install(||ranges.par_iter().try_for_each(|(path,size,start,end)|->Result<()> {
-            let url=format!("{}{path}?v={}",self.data_base,self.version);
             let mut position=*start;
             while position<*end {
-                self.data_block(path, *size, position, &url, true)?;
+                self.data_block(path, *size, position, true)?;
                 position=(position+BLOCK).min(*end);
             }
             let done=completed.fetch_add(1,std::sync::atomic::Ordering::Relaxed)+1;
-            if done%16==0||done==ranges.len(){crate::bridge::emit(serde_json::json!({"type":"game-progress","payload":{"label":format!("Preparando dados do jogo: {done}/{}",ranges.len())}}));}
+            if done.is_multiple_of(16) || done == ranges.len() {
+                crate::bridge::emit(serde_json::json!({
+                    "type": "game-progress",
+                    "payload": {"label": format!("Preparando dados do jogo: {done}/{}", ranges.len())}
+                }));
+            }
             Ok(())
         }))?;
         eprintln!("[native-assets] original boot set ready");
         Ok(())
     }
-    fn prewarm_shaders(&self, files: &[Value]) -> Result<()> {
+    fn prewarm_shaders(&self) -> Result<()> {
         use rayon::prelude::*;
         let mut batches = Vec::new();
         let mut batch = Vec::new();
         let mut bytes = 0u64;
-        for file in files {
-            let Some(path) = file[0].as_str() else {
+        for (path, size) in &self.files {
+            if !(1..=8 << 20).contains(size) {
                 continue;
-            };
-            let Some(size) = file[1].as_u64().filter(|n| *n > 0 && *n <= 8 << 20) else {
-                continue;
-            };
+            }
             if !path.starts_with("common/shaders/") || !path.ends_with(".fxc") {
                 continue;
             }
+            let size = *size;
             let first = data_cache_key(&self.data_base, &self.version, path, 0, size);
             let last = data_cache_key(
                 &self.data_base,
@@ -1075,7 +1251,7 @@ impl Assets {
             "Lote truncado: {} de {expected}",
             bytes.len()
         );
-        let cache = self.cache.read().unwrap();
+        let mut blocks = Vec::with_capacity(files.len());
         let mut position = 0;
         for (path, size) in files {
             for (number, chunk) in bytes[position..position + *size as usize]
@@ -1089,11 +1265,14 @@ impl Assets {
                     number as u64 * BLOCK,
                     *size,
                 );
-                cache.put(&key, chunk)?;
+                blocks.push((key, chunk));
             }
             position += *size as usize;
         }
-        cache.unpin_all();
+        let cache = self.cache.read().unwrap();
+        for batch in blocks.chunks(DiskCache::MAX_BATCH_BLOCKS) {
+            cache.put_batch_unpinned(batch)?;
+        }
         eprintln!(
             "[native-assets] batch cached: {} files, {} KiB",
             files.len(),
@@ -1108,10 +1287,9 @@ impl Assets {
             if *size == 0 {
                 continue;
             }
-            let url = format!("{}{path}?v={}", self.data_base, self.version);
             let mut offset = 0;
             while offset < *size {
-                self.data_block(path, *size, offset, &url, true)?;
+                self.data_block(path, *size, offset, true)?;
                 offset = (offset + FETCH_WINDOW).min(*size);
             }
         }
@@ -1122,15 +1300,13 @@ impl Assets {
             HOT_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Ok(Some(data));
         }
-        // Only disk misses acquire a stripe, never network fetches. A reader
+        // Only hot-cache misses acquire a per-key lock. A reader
         // sharing a key can reuse the already verified immutable Arc rather
-        // than allocate, read and hash the same block again. Stripe collisions
-        // may serialize unrelated reads, so measure before enabling by default.
-        let _read_guard = if *DISK_SINGLEFLIGHT {
-            use std::hash::{Hash, Hasher};
-            let mut h = rustc_hash::FxHasher::default();
-            key.hash(&mut h);
-            let guard = self.disk_reads[(h.finish() as usize) & 255].lock().unwrap();
+        // than allocate, read and hash the same block again. Exact keys avoid
+        // stripe collisions that serialize unrelated reads. Remains opt-in.
+        let read_lock = (*DISK_SINGLEFLIGHT).then(|| key_lock(&self.disk_reads, key));
+        let _read_guard = if let Some(lock) = &read_lock {
+            let guard = lock.lock().unwrap();
             if let Some(data) = self.hot(key) {
                 HOT_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 DISK_COALESCED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1143,7 +1319,8 @@ impl Assets {
         let cache = self.cache.read().unwrap();
         let disk_started = std::time::Instant::now();
         let result = cache.read(key, 8 << 20);
-        cache.unpin_all();
+        // read() returns verified owned bytes and never pins an object.
+        // Avoid taking the pin mutex (and clearing other readers' pins).
         drop(cache);
         DISK_LOOKUP_NS.fetch_add(
             disk_started.elapsed().as_nanos() as u64,
@@ -1152,42 +1329,16 @@ impl Assets {
         if let Some(bytes) = result? {
             DISK_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             DISK_READ_BYTES.fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
-            let data = Arc::new(bytes);
-            self.remember(key.to_string(), data.clone());
-            return Ok(Some(data));
+            return Ok(Some(self.remember(key.to_string(), bytes)));
         }
         Ok(None)
     }
-    fn data_block(
-        &self,
-        path: &str,
-        size: u64,
-        start: u64,
-        url: &str,
-        bulk: bool,
-    ) -> Result<Arc<Vec<u8>>> {
+    fn data_block(&self, path: &str, size: u64, start: u64, bulk: bool) -> Result<Arc<Vec<u8>>> {
         let key = data_cache_key(&self.data_base, &self.version, path, start, size);
         if let Some(data) = self.cached(&key)? {
             return Ok(data);
         }
         let (window_start, finish) = fetch_asset_window(path, start, size, bulk);
-        let lock = {
-            let mut locks = self.locks.lock().unwrap();
-            if locks.len() > 1024 {
-                locks.retain(|_, value| value.strong_count() != 0);
-            }
-            let lock_key = format!("data-file:{path}:{window_start}");
-            let lock = locks
-                .get(&lock_key)
-                .and_then(Weak::upgrade)
-                .unwrap_or_else(|| Arc::new(Mutex::new(())));
-            locks.insert(lock_key, Arc::downgrade(&lock));
-            lock
-        };
-        let _guard = lock.lock().unwrap();
-        if let Some(data) = self.cached(&key)? {
-            return Ok(data);
-        }
         // One shared, bounded range per window prevents concurrent neighbouring
         // reads from fetching the same data repeatedly.
         let whole = !self.data_base.starts_with("https://v2.fiveplay.lol/data/")
@@ -1199,12 +1350,23 @@ impl Assets {
             .iter()
             .any(|extension| path.ends_with(extension));
         let origin = if whole { 0 } else { window_start };
+        let lock = if start == origin {
+            key_lock(&self.locks, &key)
+        } else {
+            let window = data_cache_key(&self.data_base, &self.version, path, origin, size);
+            key_lock(&self.locks, &window)
+        };
+        let _guard = lock.lock().unwrap();
+        if let Some(data) = self.cached(&key)? {
+            return Ok(data);
+        }
+        let url = format!("{}{path}?v={}", self.data_base, self.version);
         FETCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let network_started = std::time::Instant::now();
         let bytes = self.runtime.block_on(async {
             let _permit = self.network.acquire().await?;
             if whole {
-                let reply = self.http.get_gzip(url, size as usize).await?;
+                let reply = self.http.get_gzip(&url, size as usize).await?;
                 ensure!(
                     reply.status.is_success() && reply.body.len() as u64 == size,
                     "Arquivo comprimido truncado ou HTTP {}",
@@ -1212,7 +1374,7 @@ impl Assets {
                 );
                 return Ok(reply.body);
             }
-            self.http.range(url, window_start, finish - 1, size).await
+            self.http.range(&url, window_start, finish - 1, size).await
         })?;
         NETWORK_FETCH_NS.fetch_add(
             network_started.elapsed().as_nanos() as u64,
@@ -1233,8 +1395,7 @@ impl Assets {
             })
             .collect();
         let cache = self.cache.read().unwrap();
-        cache.put_batch(&blocks)?;
-        cache.unpin_all();
+        cache.put_batch_unpinned(&blocks)?;
         drop(cache);
         DISK_STORE_NS.fetch_add(
             store_started.elapsed().as_nanos() as u64,
@@ -1242,78 +1403,58 @@ impl Assets {
         );
         // A single verified range already owns its buffer. Move it into
         // the hot cache instead of allocating and copying a second block.
-        if blocks.len() == 1 && origin == start && bytes.capacity() == bytes.len() {
+        if blocks.len() == 1 && origin == start {
             let (block_key, _) = blocks.pop().unwrap();
             drop(blocks);
-            let data = Arc::new(bytes);
-            self.remember(block_key, data.clone());
-            return Ok(data);
+            return Ok(self.remember(block_key, bytes));
         }
+        // Prepare owned blocks outside the shared hot-cache lock, then
+        // publish the entire verified window with one lock acquisition.
+        let mut ready = smallvec::SmallVec::<[(String, Arc<Vec<u8>>); 8]>::new();
         for (number, (block_key, chunk)) in blocks.into_iter().enumerate() {
             let at = origin + number as u64 * BLOCK;
-            let data = Arc::new(chunk.to_vec());
+            let data = hot_block(chunk.to_vec());
             if at == start {
                 first = Some(data.clone());
             }
-            self.remember(block_key, data);
+            ready.push((block_key, data));
+        }
+        {
+            let mut hot = self.hot.lock().unwrap();
+            for (block_key, data) in ready {
+                hot.insert(block_key, data);
+            }
         }
         first.context("Intervalo remoto vazio")
     }
     fn hot(&self, key: &str) -> Option<Arc<Vec<u8>>> {
         self.hot.lock().unwrap().get(key)
     }
-    fn remember(&self, key: String, data: Arc<Vec<u8>>) {
-        self.hot.lock().unwrap().insert(key, data);
+    fn remember(&self, key: String, bytes: Vec<u8>) -> Arc<Vec<u8>> {
+        let data = hot_block(bytes);
+        self.hot.lock().unwrap().insert(key, data.clone());
+        data
     }
-    fn fetch(&self, key: &str, url: &str, range: Option<(u64, u64, u64)>) -> Result<Arc<Vec<u8>>> {
-        if let Some(data) = self.hot(key) {
+    fn fetch_shader(&self, url: &str) -> Result<Arc<Vec<u8>>> {
+        let key = format!("{BUILD}:shader:{url}");
+        if let Some(data) = self.hot(&key) {
             return Ok(data);
         }
-        let lock = {
-            let mut locks = self.locks.lock().unwrap();
-            if locks.len() > 1024 {
-                locks.retain(|_, value| value.strong_count() != 0);
-            }
-            let lock = locks
-                .get(key)
-                .and_then(Weak::upgrade)
-                .unwrap_or_else(|| Arc::new(Mutex::new(())));
-            locks.insert(key.to_string(), Arc::downgrade(&lock));
-            lock
-        };
+        let lock = key_lock(&self.locks, &key);
         let _guard = lock.lock().unwrap();
-        if let Some(data) = self.hot(key) {
+        if let Some(data) = self.cached(&key)? {
             return Ok(data);
         }
-        let cached = {
-            let cache = self.cache.read().unwrap();
-            let result = cache.read(key, 8 << 20);
-            cache.unpin_all();
-            result?
-        };
-        let data = if let Some(bytes) = cached {
-            DISK_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            bytes
-        } else {
-            FETCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let bytes = self.runtime.block_on(async {
-                let _permit = self.network.acquire().await?;
-                if let Some((start, end, total)) = range {
-                    return self.http.range(url, start, end, total).await;
-                }
-                let reply = self.http.get_gzip(url, 8 << 20).await?;
-                ensure!(reply.status.is_success(), "Asset HTTP {}", reply.status);
-                Ok(reply.body)
-            })?;
-            DECODED_BYTES.fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
-            let cache = self.cache.read().unwrap();
-            cache.put(key, &bytes)?;
-            cache.unpin_all();
-            bytes
-        };
-        let data = Arc::new(data);
-        self.remember(key.to_string(), data.clone());
-        Ok(data)
+        FETCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let bytes = self.runtime.block_on(async {
+            let _permit = self.network.acquire().await?;
+            let reply = self.http.get_gzip(url, 8 << 20).await?;
+            ensure!(reply.status.is_success(), "Asset HTTP {}", reply.status);
+            Ok(reply.body)
+        })?;
+        DECODED_BYTES.fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        self.cache.read().unwrap().put_unpinned(&key, &bytes)?;
+        Ok(self.remember(key, bytes))
     }
     fn pack(&self, record: &Value) -> Result<Arc<Vec<u8>>> {
         let number = record["p"][0].as_u64().context("Pack ausente")? as usize;
@@ -1322,7 +1463,7 @@ impl Assets {
             .context("Arquivo de pack ausente")?;
         safe_relative(file)?;
         let url = format!("{}{file}", self.shader_base);
-        self.fetch(&format!("{BUILD}:shader:{url}"), &url, None)
+        self.fetch_shader(&url)
     }
 }
 
@@ -1360,7 +1501,7 @@ pub fn shader_text(directory: &Path, hash: &str, constants: bool) -> Result<Stri
         }
     }
     let url = format!("{}{}", assets.shader_base, filename);
-    let bytes = assets.fetch(&format!("{BUILD}:shader:{url}"), &url, None)?;
+    let bytes = assets.fetch_shader(&url)?;
     Ok(std::str::from_utf8(&bytes)?.to_owned())
 }
 
@@ -1381,7 +1522,7 @@ fn shader_pack_slice(record: &Value, constants: bool) -> Option<(usize, usize)> 
 
 pub fn prefetch_shader(hash: &str) {
     let Some(assets) = ASSETS.get() else { return };
-    let Some(record) = assets.index.get(hash).filter(|r| r["ok"] == true).cloned() else {
+    let Some(record) = assets.index.get(hash).filter(|r| r["ok"] == true) else {
         return;
     };
     let packed = record["p"][0].as_u64().is_some();
@@ -1400,13 +1541,13 @@ pub fn prefetch_shader(hash: &str) {
     let hash = hash.to_owned();
     assets.background.spawn(move || {
         if packed {
-            let _ = owned.pack(&record);
+            let _ = owned.pack(record);
         } else {
             let url = format!("{}{hash}.wgsl", owned.shader_base);
-            let _ = owned.fetch(&format!("{BUILD}:shader:{url}"), &url, None);
+            let _ = owned.fetch_shader(&url);
             if record["consts"] != Value::Null && record["consts"] != Value::Bool(false) {
                 let url = format!("{}{hash}.consts.json", owned.shader_base);
-                let _ = owned.fetch(&format!("{BUILD}:shader:{url}"), &url, None);
+                let _ = owned.fetch_shader(&url);
             }
         }
         owned.prefetching.lock().unwrap().remove(&key);
@@ -1466,10 +1607,9 @@ pub fn prefetch_data(path: &str, size: u64, offset: u64, length: u64, low: bool)
     let job = move || {
         let result = (|| -> Result<()> {
             let _permit = owned.runtime.block_on(owned.hint_slots.acquire())?;
-            let url = format!("{}{path}?v={}", owned.data_base, owned.version);
             let mut at = start;
             while at < end {
-                owned.data_block(&path, size, at, &url, length >= 256 << 10)?;
+                owned.data_block(&path, size, at, length >= 256 << 10)?;
                 at += BLOCK;
             }
             Ok(())
@@ -1507,13 +1647,12 @@ pub fn read_data_chunks(
     );
     let assets = ASSETS.get().context("Transporte remoto desativado")?;
     let _live = LiveRead::begin();
-    let url = format!("{}{path}?v={}", assets.data_base, assets.version);
     let end = offset + length;
     let mut position = offset;
     while position < end {
         let start = position / BLOCK * BLOCK;
         let finish = (start + BLOCK).min(size);
-        let data = assets.data_block(path, size, start, &url, length >= 256 << 10)?;
+        let data = assets.data_block(path, size, start, length >= 256 << 10)?;
         ensure!(
             data.len() as u64 == finish - start,
             "Bloco de dados truncado"
@@ -1526,6 +1665,10 @@ pub fn read_data_chunks(
     Ok(())
 }
 
-pub fn enabled() -> bool {
-    ASSETS.get().is_some()
+pub fn manifest_files() -> Option<&'static [(String, u64)]> {
+    ASSETS.get().map(|assets| assets.files.as_slice())
+}
+
+pub fn shader_index() -> Option<ShaderIndex> {
+    ASSETS.get().map(|assets| Arc::clone(&assets.index))
 }

@@ -1716,6 +1716,7 @@ pub fn script_tick(
         // manufacturing FPS by benchmarking an empty screen.
         if WORLD_REPORTED.load(Ordering::Relaxed) {
             stress_probe(&mut c);
+            gameplay_probe(&mut c);
         }
 
         if crate::pad::ACTIVE.load(Ordering::Relaxed) || cfg!(target_os = "ios") {
@@ -1817,6 +1818,249 @@ struct StressProbe {
 struct StressVehicle {
     handle: i32,
     destroyed: bool,
+}
+
+// Opt-in sandbox gameplay replay. Uses the guest's actual controls, vehicle
+// physics, wanted system and streamed world; never runs in normal play.
+#[derive(Default)]
+struct GameplayProbe {
+    start: Option<Instant>,
+    observation: Option<Instant>,
+    last_action: Option<Instant>,
+    origin: Option<[f32; 3]>,
+    last_position: Option<[f32; 3]>,
+    distance: f32,
+    cars: Vec<i32>,
+    exploded: Vec<i32>,
+    jet: i32,
+    seated: bool,
+    flight_origin: Option<[f32; 3]>,
+    max_flight_distance: f32,
+    max_wanted: i32,
+    finished: bool,
+}
+
+pub fn gameplay_test_enabled() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var("WGR_TEST_GAMEPLAY").as_deref() == Ok("1")
+            && matches!(
+                std::env::var("WGR_TEST_STRESS").as_deref(),
+                Ok("1" | "standard")
+            )
+    });
+    *ENABLED
+}
+
+#[cfg(feature = "jit")]
+pub fn runtime_commands() -> std::borrow::Cow<'static, [(&'static str, &'static str)]> {
+    if !gameplay_test_enabled() {
+        return std::borrow::Cow::Borrowed(COMMANDS);
+    }
+    let mut commands = COMMANDS.to_vec();
+    commands.extend([
+        (
+            "SetMaxWantedLevel",
+            "player_commands::CommandSetMaxWantedLevel(int)",
+        ),
+        (
+            "AlterWantedLevel",
+            "player_commands::CommandAlterWantedLevel(int, int, bool)",
+        ),
+        (
+            "ApplyWantedLevelChangeNow",
+            "player_commands::CommandApplyWantedLevelChangeNow(int, bool)",
+        ),
+        (
+            "GetPlayerWantedLevel",
+            "player_commands::CommandGetPlayerWantedLevel(int)",
+        ),
+        (
+            "SetPoliceIgnorePlayer",
+            "player_commands::CommandSetPoliceIgnorePlayer(int, bool)",
+        ),
+    ]);
+    std::borrow::Cow::Owned(commands)
+}
+
+fn gameplay_probe(c: &mut Cmd) {
+    static STATE: std::sync::LazyLock<Mutex<GameplayProbe>> =
+        std::sync::LazyLock::new(|| Mutex::new(GameplayProbe::default()));
+    if !gameplay_test_enabled() {
+        return;
+    }
+    let mut state = STATE.lock().unwrap();
+    if state.finished {
+        return;
+    }
+    let now = Instant::now();
+    let elapsed = now
+        .duration_since(*state.start.get_or_insert(now))
+        .as_secs_f32();
+    // The Standard jet formation ends by 35 seconds. Do not disturb its camera.
+    if elapsed < 36.0 {
+        return;
+    }
+    let ped = c.i("PlayerPedId", &[]);
+    if !c.exists(ped) {
+        return;
+    }
+    let pos = c.v("GetEntityCoords", &[i(ped), b(true)]);
+    if !pos.iter().all(|v| v.is_finite()) {
+        return;
+    }
+    state.origin.get_or_insert(pos);
+    let phase = if elapsed < 48.0 {
+        "walk"
+    } else if elapsed < 75.0 {
+        "traffic_and_police"
+    } else if elapsed < 125.0 {
+        "flight"
+    } else {
+        "finish"
+    };
+    let action_due = state
+        .last_action
+        .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(2));
+    if phase == "walk" {
+        c.i("SetControlValueNextFrame", &[i(0), i(31), f(-1.0)]);
+        c.i("SetControlValueNextFrame", &[i(0), i(21), f(1.0)]);
+    } else if phase == "traffic_and_police" {
+        if action_due {
+            state.last_action = Some(now);
+            let player = c.i("PlayerId", &[]);
+            c.i("SetMaxWantedLevel", &[i(5)]);
+            c.i("SetPoliceIgnorePlayer", &[i(player), b(false)]);
+            c.i("AlterWantedLevel", &[i(player), i(4), b(false)]);
+            c.i("ApplyWantedLevelChangeNow", &[i(player), b(false)]);
+            // Spawn real vehicles in front of the moving player, then let the
+            // game's explosion and destruction logic process them.
+            let model = proto::joaat("adder");
+            if state.cars.len() < 6 && model_ready(c, model) {
+                let yaw = c.f("GetEntityHeading", &[i(ped)]).to_radians();
+                let side = if state.cars.len() % 2 == 0 { -8.0 } else { 8.0 };
+                let at = c.vec_arg(
+                    1,
+                    [
+                        pos[0] - yaw.sin() * 22.0 + yaw.cos() * side,
+                        pos[1] + yaw.cos() * 22.0 + yaw.sin() * side,
+                        pos[2] + 1.0,
+                    ],
+                );
+                let car = c.i(
+                    "CreateVehicle",
+                    &[
+                        i(model as i32),
+                        at,
+                        f(yaw.to_degrees()),
+                        b(false),
+                        b(false),
+                        b(false),
+                    ],
+                );
+                if c.exists(car) && !state.cars.contains(&car) {
+                    c.i("SetEntityAsMissionEntity", &[i(car), b(true), b(true)]);
+                    state.cars.push(car);
+                    crate::bridge::emit(
+                        serde_json::json!({"type":"native_gameplay_car","handle":car,"count":state.cars.len()}),
+                    );
+                }
+            }
+            let target = state
+                .cars
+                .iter()
+                .copied()
+                .find(|v| !state.exploded.contains(v));
+            if let Some(car) = target {
+                if c.exists(car) {
+                    let p = c.v("GetEntityCoords", &[i(car), b(true)]);
+                    c.i("ExplodeVehicle", &[i(car), b(true), b(false)]);
+                    let at = c.vec_arg(1, p);
+                    c.i(
+                        "AddExplosion",
+                        &[at, i(2), f(1.0), b(true), b(false), f(0.0), b(false)],
+                    );
+                    state.exploded.push(car);
+                    crate::bridge::emit(
+                        serde_json::json!({"type":"native_gameplay_car_explosion","handle":car}),
+                    );
+                }
+            }
+        }
+        c.i("SetControlValueNextFrame", &[i(0), i(31), f(-0.7)]);
+    } else if phase == "flight" {
+        if state.jet == 0 && model_ready(c, 0xb39b0ae6) {
+            let heading = c.f("GetEntityHeading", &[i(ped)]);
+            let p = c.vec_arg(1, [pos[0], pos[1], pos[2] + 90.0]);
+            let jet = c.i(
+                "CreateVehicle",
+                &[
+                    i(0xb39b0ae6u32 as i32),
+                    p,
+                    f(heading),
+                    b(false),
+                    b(false),
+                    b(false),
+                ],
+            );
+            if c.exists(jet) {
+                state.jet = jet;
+                c.i("SetEntityAsMissionEntity", &[i(jet), b(true), b(true)]);
+                c.i("SetVehicleEngineOn", &[i(jet), b(true), b(true), b(false)]);
+                c.i("SetPedIntoVehicle", &[i(ped), i(jet), i(-1)]);
+                let yaw = heading.to_radians();
+                let velocity = c.vec_arg(1, [-yaw.sin() * 65.0, yaw.cos() * 65.0, 4.0]);
+                c.i("SetEntityVelocity", &[i(jet), velocity]);
+                state.flight_origin = Some(c.v("GetEntityCoords", &[i(jet), b(true)]));
+                crate::bridge::emit(serde_json::json!({"type":"native_gameplay_jet","handle":jet}));
+            }
+        }
+        if state.jet != 0
+            && c.exists(state.jet)
+            && c.i("GetVehiclePedIsIn", &[i(ped), b(false)]) == state.jet
+        {
+            state.seated = true;
+            c.i("SetControlValueNextFrame", &[i(0), i(87), f(1.0)]);
+            let p = c.v("GetEntityCoords", &[i(state.jet), b(true)]);
+            if let Some(origin) = state.flight_origin {
+                // Flight control IDs from the guest's GTA control contract.
+                // Pitch up while below the initial flight altitude. No
+                // teleporting or repeatedly forcing velocity to fake travel.
+                let pitch = ((origin[2] + 40.0 - p[2]) / 100.0).clamp(0.0, 0.65);
+                if pitch > 0.0 {
+                    c.i("SetControlValueNextFrame", &[i(0), i(111), f(pitch)]);
+                }
+                c.i("SetControlValueNextFrame", &[i(0), i(89), f(0.08)]);
+                state.max_flight_distance = state.max_flight_distance.max(dist(origin, p));
+            }
+        }
+    }
+    if state
+        .observation
+        .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(1))
+        || phase == "finish"
+    {
+        state.observation = Some(now);
+        if let Some(last) = state.last_position.replace(pos) {
+            state.distance += dist(last, pos);
+        }
+        let player = c.i("PlayerId", &[]);
+        let wanted = c.i("GetPlayerWantedLevel", &[i(player)]);
+        state.max_wanted = state.max_wanted.max(wanted);
+        let destroyed = state
+            .exploded
+            .iter()
+            .filter(|&&v| c.exists(v) && c.i("IsEntityDead", &[i(v), b(false)]) != 0)
+            .count();
+        crate::bridge::emit(
+            serde_json::json!({"type":"native_gameplay_observation","phase":phase,"elapsed":elapsed,"position":pos,"distance":state.distance,"wanted":wanted,"max_wanted":state.max_wanted,"cars_spawned":state.cars.len(),"cars_targeted":state.exploded.len(),"cars_destroyed":destroyed,"seated":state.seated,"flight_distance":state.max_flight_distance}),
+        );
+        if phase == "finish" {
+            state.finished = true;
+            crate::bridge::emit(
+                serde_json::json!({"type":"native_gameplay_finished","distance":state.distance,"max_wanted":state.max_wanted,"cars_spawned":state.cars.len(),"cars_targeted":state.exploded.len(),"cars_destroyed":destroyed,"flight_distance":state.max_flight_distance,"seated":state.seated}),
+            );
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

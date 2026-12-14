@@ -303,13 +303,16 @@ fn fix_settings(texture_quality: Option<i64>, no_msaa: bool) {
         set("TextureQuality", &|_| q.clamp(0, 2));
     }
     set("ShaderQuality", &|v| v.max(1));
-    set("MSAA", &|v| {
-        if v > 4 {
-            v.min(crate::gpu::max_msaa() as i64)
-        } else {
-            v
-        }
-    });
+    // A command-line override takes precedence without changing the saved MSAA.
+    if !std::env::args().any(|arg| arg.eq_ignore_ascii_case("-multiSample=0")) {
+        set("MSAA", &|v| {
+            if v > 4 {
+                v.min(crate::gpu::max_msaa() as i64)
+            } else {
+                v
+            }
+        });
+    }
     if no_msaa {
         for tag in ["MSAA", "MSAAFragments", "MSAAQuality", "ReflectionMSAA"] {
             set(tag, &|_| 0);

@@ -343,7 +343,8 @@ impl HttpClient {
                 url = next;
                 continue;
             }
-            if let Some(size) = response.content_length() {
+            let content_length = response.content_length();
+            if let Some(size) = content_length {
                 ensure!(
                     size <= limit as u64 || method == Method::HEAD,
                     "Resposta excede o limite de {limit} bytes"
@@ -351,8 +352,13 @@ impl HttpClient {
             }
             let status = response.status();
             let reply_headers = response.headers().clone();
-            let mut body = vec![];
+            let mut body = Vec::new();
             if method != Method::HEAD {
+                // A bounded reservation avoids repeated growth/copying for
+                // HTTP range blocks. Never reserve an unbounded remote hint.
+                if let Some(size) = content_length {
+                    body.reserve_exact((size.min(1 << 20) as usize).min(limit));
+                }
                 let mut stream = response.bytes_stream();
                 while let Some(chunk) = stream.next().await {
                     let chunk = chunk.map_err(|e| {

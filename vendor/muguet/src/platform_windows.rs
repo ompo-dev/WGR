@@ -5,7 +5,9 @@ use std::os::windows::fs::FileExt;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows_sys::Win32::System::ProcessStatus::{
+    GetPerformanceInfo, GetProcessMemoryInfo, PERFORMANCE_INFORMATION, PROCESS_MEMORY_COUNTERS,
+};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
     THREAD_PRIORITY_NORMAL,
@@ -19,6 +21,22 @@ pub fn footprint_mb() -> u64 {
         return 0;
     }
     counters.WorkingSetSize as u64 >> 20
+}
+
+/// Available physical RAM and system commit, not the process working set.
+/// A shrinking working set can mean paging rather than lower memory use.
+pub fn system_memory_mib() -> Option<(u64, u64, u64)> {
+    let mut info: PERFORMANCE_INFORMATION = unsafe { std::mem::zeroed() };
+    info.cb = std::mem::size_of_val(&info) as u32;
+    if unsafe { GetPerformanceInfo(&mut info, info.cb) } == 0 {
+        return None;
+    }
+    let mib = |pages: usize| (pages as u64).saturating_mul(info.PageSize as u64) >> 20;
+    Some((
+        mib(info.PhysicalAvailable),
+        mib(info.CommitTotal),
+        mib(info.CommitLimit),
+    ))
 }
 
 // These Mach-only counters are unavailable here; they are not process RAM measurements.

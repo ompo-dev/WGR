@@ -17,6 +17,8 @@ struct FrameIntervals {
     last: Option<Instant>,
     micros: Vec<u64>,
     overflow: u64,
+    // Keep the full active window, including intervals that cross sample boundaries.
+    world_ns: Vec<u64>,
 }
 static FRAME_INTERVALS: std::sync::LazyLock<Mutex<FrameIntervals>> =
     std::sync::LazyLock::new(|| Mutex::new(FrameIntervals::default()));
@@ -34,6 +36,28 @@ fn summarize_intervals(mut micros: Vec<u64>, overflow: u64) -> Value {
     json!({"count":count,"overflow":overflow,"p99_us":percentile(99),"max_us":micros.last(),"over_60fps_budget":micros.iter().filter(|&&us| us > 16667).count(),"over_40ms":micros.iter().filter(|&&us| us >= 40000).count()})
 }
 
+// 1% low = reciprocal of mean duration of the slowest ceil(N/100) frames.
+// Do not average per-second percentiles or accept a truncated run.
+const MAX_WORLD_INTERVALS: usize = 65_536;
+fn one_percent_low(mut nanos: Vec<u64>) -> Value {
+    let frames = nanos.len();
+    if !(100..=MAX_WORLD_INTERVALS).contains(&frames) {
+        return Value::Null;
+    }
+    let slow = frames.div_ceil(100);
+    let start = frames - slow;
+    nanos.select_nth_unstable(start);
+    let tail = &mut nanos[start..];
+    tail.sort_unstable();
+    let total_ns: u128 = tail.iter().map(|&ns| ns as u128).sum();
+    if total_ns == 0 {
+        return Value::Null;
+    }
+    let mean_ns = total_ns as f64 / slow as f64;
+    json!({"frames":frames,"slow_frames":slow,"mean_ms":mean_ns / 1e6,
+           "fps":1e9 / mean_ns,"slowest_ns":tail})
+}
+
 #[cfg(test)]
 mod frame_interval_tests {
     use super::*;
@@ -46,11 +70,31 @@ mod frame_interval_tests {
         assert_eq!(value["over_40ms"], 1);
         assert!(summarize_intervals(vec![], 1)["max_us"].is_null());
     }
+    #[test]
+    fn low_uses_actual_slowest_intervals_and_rejects_incomplete_runs() {
+        let mut ns = vec![8_000_000; 99];
+        assert!(one_percent_low(ns.clone()).is_null());
+        ns.push(20_000_000);
+        assert_eq!(one_percent_low(ns.clone())["fps"], 50.0);
+        ns.insert(0, 30_000_000);
+        let result = one_percent_low(ns);
+        assert_eq!(result["slow_frames"], 2);
+        assert_eq!(result["fps"], 40.0);
+        assert!(one_percent_low(vec![1; MAX_WORLD_INTERVALS + 1]).is_null());
+    }
 }
-pub fn emit(value: Value) {
+pub fn emit(mut value: Value) {
     if value["type"] == "game-progress" && value["payload"]["world"] == true {
         WORLD_AT.get_or_init(Instant::now);
         WORLD_READY.store(true, Ordering::Release);
+    } else if *FRAME_PACING
+        && matches!(
+            value["type"].as_str(),
+            Some("native_stress_finished" | "native_gameplay_finished")
+        )
+    {
+        let nanos = FRAME_INTERVALS.lock().unwrap().world_ns.clone();
+        value["one_percent_low"] = one_percent_low(nanos);
     }
     println!("WGR_EVENT {value}");
 }
@@ -136,10 +180,17 @@ pub fn presented() {
     let first = {
         let mut intervals = FRAME_INTERVALS.lock().unwrap();
         if let Some(previous) = intervals.last.replace(now) {
-            let us = now
-                .duration_since(previous)
-                .as_micros()
-                .min(u64::MAX as u128) as u64;
+            let interval = now.duration_since(previous);
+            if intervals.world_ns.len() <= MAX_WORLD_INTERVALS
+                && WORLD_AT
+                    .get()
+                    .is_some_and(|at| now.saturating_duration_since(*at).as_secs() >= 4)
+            {
+                intervals
+                    .world_ns
+                    .push(interval.as_nanos().min(u64::MAX as u128) as u64);
+            }
+            let us = interval.as_micros().min(u64::MAX as u128) as u64;
             if intervals.micros.len() < 4096 {
                 intervals.micros.push(us);
             } else {
@@ -171,6 +222,12 @@ pub fn sample() {
                 (PRESENTED.load(Ordering::Relaxed), Vec::new(), 0)
             };
             let fps = (frames - previous) as f64 / now.duration_since(at).as_secs_f64();
+            #[cfg(windows)]
+            let system_memory = crate::platform_windows::system_memory_mib().map(|(available, committed, limit)| {
+                json!({"available_mib":available,"committed_mib":committed,"commit_limit_mib":limit})
+            });
+            #[cfg(not(windows))]
+            let system_memory: Option<Value> = None;
             let frame_intervals = if *FRAME_PACING {
                 summarize_intervals(micros, overflow)
             } else {
@@ -180,7 +237,7 @@ pub fn sample() {
                 .get()
                 .map(|at| now.saturating_duration_since(*at).as_millis() as u64);
             emit(
-                json!({"type":"game-fps","payload":{"fps":fps,"frames":frames,"frame_intervals":frame_intervals,"world_elapsed_ms":world_elapsed_ms,"backend":"native","process_working_set_mib":crate::footprint_mb(),"physics_scratch_warnings":crate::host::physics_scratch_warnings(),"render":{"skipped_draws":crate::gpu::SKIPPED_DRAWS.load(Ordering::Relaxed),"pending_pipeline_draws":crate::gpu::PENDING_PIPELINE_DRAWS.load(Ordering::Relaxed),"validation_errors":crate::gpu::VALIDATION_ERRORS.load(Ordering::Relaxed),"live_pipelines":crate::gpu::LIVE_PIPELINES.load(Ordering::Relaxed)},"input":crate::input::snapshot(),"io":crate::remote::metrics()}}),
+                json!({"type":"game-fps","payload":{"fps":fps,"sample_duration_ms":now.duration_since(at).as_millis() as u64,"frames":frames,"frame_intervals":frame_intervals,"world_elapsed_ms":world_elapsed_ms,"backend":"native","process_working_set_mib":crate::footprint_mb(),"system_memory":system_memory,"physics_scratch_warnings":crate::host::physics_scratch_warnings(),"render":{"skipped_draws":crate::gpu::SKIPPED_DRAWS.load(Ordering::Relaxed),"pending_pipeline_draws":crate::gpu::PENDING_PIPELINE_DRAWS.load(Ordering::Relaxed),"validation_errors":crate::gpu::VALIDATION_ERRORS.load(Ordering::Relaxed),"live_pipelines":crate::gpu::LIVE_PIPELINES.load(Ordering::Relaxed)},"input":crate::input::snapshot(),"io":crate::remote::metrics()}}),
             );
             *last = Some((now, frames));
         }

@@ -12,6 +12,8 @@ param(
     [ValidateRange(128,65536)][int]$WarmPipelineLimit = 8192,
     [switch]$ResourceCounters,
     [ValidateRange(0,1000)][double]$MinimumFps = 0,
+    [ValidateRange(0,1048576)][int]$MinAvailableRamMiB = 0,
+    [ValidateRange(0,1048576)][int]$MinCommitHeadroomMiB = 0,
     [string]$Name = 'uncapped'
 )
 $ErrorActionPreference = 'Stop'
@@ -22,6 +24,14 @@ if (Get-Process WGR -ErrorAction SilentlyContinue) { throw 'Feche a instância W
 $reportPath = Join-Path $project "artifacts/perf-$Name.json"
 if (Test-Path -LiteralPath $reportPath) { throw 'Use um nome novo para preservar a medição anterior.' }
 $before = (Get-PSDrive C).Free
+$launcherHash=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+$adjacentRuntime=Join-Path (Split-Path $exe -Parent) 'wgr-rage.exe'
+$runtimeHash=if(Test-Path -LiteralPath $adjacentRuntime){(Get-FileHash -LiteralPath $adjacentRuntime -Algorithm SHA256).Hash}else{$null}
+$hostBefore=Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory | Select-Object AvailableMBytes,CommittedBytes,CommitLimit,PagesInputPersec
+$commitHeadroomMiB=[math]::Floor(([double]$hostBefore.CommitLimit-[double]$hostBefore.CommittedBytes)/1MB)
+if ($hostBefore.AvailableMBytes -lt $MinAvailableRamMiB -or $commitHeadroomMiB -lt $MinCommitHeadroomMiB) {
+    throw ('Memória insuficiente para comparação controlada: disponível {0} MiB (mínimo {1}), margem de commit {2} MiB (mínimo {3}). Nenhum aplicativo foi encerrado.' -f $hostBefore.AvailableMBytes,$MinAvailableRamMiB,$commitHeadroomMiB,$MinCommitHeadroomMiB)
+}
 $samples = [Collections.Generic.List[object]]::new()
 $arguments = @('--gta-smoke','--gta-fps',$Fps,'--smoke',('"'+$reportPath+'"'))
 if ($Map -eq 'env_test') { $arguments += @('--gta-map','env_test') }
@@ -74,6 +84,16 @@ try {
     }
     $rendererConfig['WGR_PRELINK_THREADS']=[Environment]::GetEnvironmentVariable('WGR_PRELINK_THREADS','Process')
     $rendererConfig['WGR_FAST_IMPORTS']=[Environment]::GetEnvironmentVariable('WGR_FAST_IMPORTS','Process')
+    $rendererConfig['WGR_PHYSICS_SCRATCH_KIB']=[Environment]::GetEnvironmentVariable('WGR_PHYSICS_SCRATCH_KIB','Process')
+    $rendererConfig['WGR_ADAPTIVE_WARMUP']=[Environment]::GetEnvironmentVariable('WGR_ADAPTIVE_WARMUP','Process')
+    $rendererConfig['WGR_WARM_PIPELINE_LIMIT']=[Environment]::GetEnvironmentVariable('WGR_WARM_PIPELINE_LIMIT','Process')
+    $rendererConfig['WGR_COMPLETION_POLL_US']=[Environment]::GetEnvironmentVariable('WGR_COMPLETION_POLL_US','Process')
+    $rendererConfig['WGR_STRICT_DEMAND_PIPELINES']=[Environment]::GetEnvironmentVariable('WGR_STRICT_DEMAND_PIPELINES','Process')
+    $rendererConfig['WGR_VK_DYNAMIC_BIAS']=[Environment]::GetEnvironmentVariable('WGR_VK_DYNAMIC_BIAS','Process')
+    $rendererConfig['WGR_VK_COMPACT_WARMUP']=[Environment]::GetEnvironmentVariable('WGR_VK_COMPACT_WARMUP','Process')
+    $rendererConfig['WGR_GPU_BACKEND']=[Environment]::GetEnvironmentVariable('WGR_GPU_BACKEND','Process')
+    $rendererConfig['WGR_DRIVER_PIPELINE_CACHE']=[Environment]::GetEnvironmentVariable('WGR_DRIVER_PIPELINE_CACHE','Process')
+    $rendererConfig['WGR_UNIFORM_BELT']=[Environment]::GetEnvironmentVariable('WGR_UNIFORM_BELT','Process')
     $process = Start-Process -FilePath $exe -ArgumentList $arguments -WindowStyle Normal -PassThru
 } finally {
     foreach($key in $savedEnv.Keys) { [Environment]::SetEnvironmentVariable($key,$savedEnv[$key],'Process') }
@@ -106,7 +126,8 @@ while (-not $process.HasExited -and $watch.Elapsed.TotalSeconds -lt 930) {
         $engines=@(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^pid_(\d+)_(.+)$' -and $ids.Contains([int]$Matches[1]) } | ForEach-Object { [pscustomobject]@{instance=$_.Name;engine=($_.Name -replace '^pid_\d+_','');utilization_pct=[double]$_.UtilizationPercentage} })
         $disk=Get-CimInstance Win32_PerfFormattedData_PerfDisk_PhysicalDisk -Filter "Name='_Total'" -ErrorAction SilentlyContinue | Select-Object DiskReadBytesPersec,DiskWriteBytesPersec,DiskReadsPersec,DiskWritesPersec
     }
-    $samples.Add([pscustomobject]@{ seconds=[math]::Round($watch.Elapsed.TotalSeconds,3); sample_duration_ms=[math]::Round(($watch.Elapsed.TotalSeconds-$sampleStarted)*1000,1); members=$members; private_bytes=($members|Measure-Object private_bytes -Sum).Sum; working_bytes=($members|Measure-Object working_bytes -Sum).Sum; gpu_process_memory=$gpu; gpu_engines=$engines; system_physical_disk=$disk; free_disk_bytes=(Get-PSDrive C).Free; system_memory=$memory; visible_main_window=($process.MainWindowHandle -ne [IntPtr]::Zero) })
+    $compilers=@(Get-Process cargo,rustc,link,cl,clang,clang-cl -ErrorAction SilentlyContinue | Where-Object {-not $ids.Contains($_.Id)} | Select-Object Id,ProcessName,CPU,WorkingSet64)
+    $samples.Add([pscustomobject]@{ seconds=[math]::Round($watch.Elapsed.TotalSeconds,3); sample_duration_ms=[math]::Round(($watch.Elapsed.TotalSeconds-$sampleStarted)*1000,1); members=$members; private_bytes=($members|Measure-Object private_bytes -Sum).Sum; working_bytes=($members|Measure-Object working_bytes -Sum).Sum; gpu_process_memory=$gpu; gpu_engines=$engines; system_physical_disk=$disk; free_disk_bytes=(Get-PSDrive C).Free; system_memory=$memory; concurrent_compilers=$compilers; visible_main_window=($process.MainWindowHandle -ne [IntPtr]::Zero) })
     $nativeMembers=@($members | Where-Object name -eq 'wgr-rage')
     foreach($nativeMember in $nativeMembers) { [void]$nativeIdentities.Add("$($nativeMember.pid):$($nativeMember.created)") }
     if($nativeMembers.Count){$nativeMissingSamples=0}elseif($nativeIdentities.Count){$nativeMissingSamples++}
@@ -133,6 +154,7 @@ $targetHandles = [Collections.Generic.HashSet[int]]::new()
 $visibleHoldMs=0; $cameraAnchorEvent=$null; $cameraObservations=@();$inputLast=$null
 $frameIntervals = @()
 $ioSamples=@()
+$onePercentLow=$null
 $activeFps=@(); $phaseFps=@{spawn=@();formation=@();detonation=@();wreckage=@()}; $phase='spawn'; $activeEndSeconds=$null; $scenarioVersion=$null; $physicsWarningFirst=$null; $physicsWarningLast=$null; $renderFirst=$null; $renderLast=$null; $peakLivePipelines=0
 if ($isStress -and $report.diagnostic.game_id) {
     $logPath = Join-Path $env:LOCALAPPDATA ('WGR/profiles/'+$report.diagnostic.game_id+'/native-logs/output.log')
@@ -153,6 +175,7 @@ if ($isStress -and $report.diagnostic.game_id) {
                 }
                 if ($event.type -eq 'native_stress_finished') {
                     $stressFinished = $event.profile -eq $StressProfile.ToLowerInvariant()
+                    if ($stressFinished) { $onePercentLow=$event.one_percent_low }
                     $scenarioVersion = if ($null -ne $event.scenario_version) { [int]$event.scenario_version } elseif ($null -ne $event.destroyed -and $null -ne $event.targeted) { 2 } else { 1 }
                     $targeted = [int]$event.targeted; $destroyed = [int]$event.destroyed
                     $visibleHoldMs=[long]$event.visible_hold_ms
@@ -174,7 +197,9 @@ if ($isStress -and $report.diagnostic.game_id) {
                         $physicsWarningLast=[long]$event.payload.physics_scratch_warnings
                     }
                     $activeEndSeconds=$event.payload.world_elapsed_ms/1000.0
-                    if ([double]$event.payload.fps -gt 0) { $activeFps+= [double]$event.payload.fps; $phaseFps[$phase]+= [double]$event.payload.fps }
+                    # Zero presents in an active world interval is a stall,
+                    # not an invalid sample. Never hide it from the gate.
+                    if ($null -ne $event.payload.fps -and [double]$event.payload.fps -ge 0) { $activeFps+= [double]$event.payload.fps; $phaseFps[$phase]+= [double]$event.payload.fps }
                     if($event.payload.io){$ioSamples+=@([pscustomobject]@{seconds=$event.payload.world_elapsed_ms/1000.0;io=$event.payload.io})}
                 }
             }
@@ -202,12 +227,24 @@ $stressComplete = -not $isStress -or ($scenarioVersion -eq $requiredScenario -an
 $measuredFrames = ($frameIntervals | Measure-Object count -Sum).Sum
 $budgetMisses = ($frameIntervals | Measure-Object over_60fps_budget -Sum).Sum
 $frameOverflow = ($frameIntervals | Measure-Object overflow -Sum).Sum
-$framePacingPassed = $frameIntervals.Count -ge 20 -and $measuredFrames -gt 0 -and $budgetMisses -eq 0 -and $frameOverflow -eq 0
+# The final stress event retains the exact nanosecond durations of the
+# slowest 1% over the entire active window, including its final partial
+# sample. The maximum is therefore the true worst interval, not a percentile
+# reconstructed from rounded one-second samples. Fail closed without it.
+$requiredBudgetNs = if($MinimumFps -gt 0){[long][math]::Floor(1000000000.0/$MinimumFps)}else{$null}
+$tail = @($onePercentLow.slowest_ns | Where-Object {$null -ne $_})
+$exactWorstNs = if($tail.Count){[long]($tail | Measure-Object -Maximum).Maximum}else{$null}
+$completeExactTail = $null -ne $onePercentLow -and $onePercentLow.frames -ge 100 -and $onePercentLow.frames -le 65536 -and $tail.Count -eq [math]::Ceiling($onePercentLow.frames/100.0) -and $tail.Count -eq $onePercentLow.slow_frames -and $exactWorstNs -gt 0
+$framePacingPassed = $frameIntervals.Count -ge 20 -and $measuredFrames -gt 0 -and $frameOverflow -eq 0 -and $completeExactTail -and $null -ne $requiredBudgetNs -and $exactWorstNs -le $requiredBudgetNs
 $physicsIntegrityPassed = if ($null -ne $physicsWarningLast) { $physicsWarningLast -eq 0 } else { $null }
 $renderSkipped=if($null -ne $renderFirst -and $null -ne $renderLast){[long]$renderLast.skipped_draws-[long]$renderFirst.skipped_draws}else{$null}
 $renderPending=if($null -ne $renderFirst -and $null -ne $renderLast){[long]$renderLast.pending_pipeline_draws-[long]$renderFirst.pending_pipeline_draws}else{$null}
 $renderIntegrityPassed=($null -ne $renderSkipped -and $renderSkipped -eq 0 -and $renderPending -eq 0 -and $renderLast.validation_errors -eq 0)
 $inputIntegrityPassed= -not $IsolatedInput -or ($null -ne $inputLast -and $inputLast.benchmark_isolated -eq $true -and $inputLast.key_events -eq 0 -and $inputLast.relative_mouse_events -eq 0 -and $inputLast.absolute_events -eq 0 -and $inputLast.held_count -eq 0)
+$onePercentPassed = $isStress -and $report.world_confirmed -and $stressComplete -and $nativeIdentities.Count -eq 1 -and
+    -not $nativeRestarted -and -not $nativeExitedEarly -and $values.Count -ge 20 -and $frameOverflow -eq 0 -and
+    $physicsIntegrityPassed -and $renderIntegrityPassed -and $inputIntegrityPassed -and
+    $onePercentLow.frames -ge 100 -and $onePercentLow.fps -ge $MinimumFps
 $performancePassed = $report.world_confirmed -and -not $nativeRestarted -and -not $nativeExitedEarly -and $values.Count -ge 20 -and $stressComplete -and $values[0] -ge $MinimumFps -and (-not $isStress -or ($framePacingPassed -and $physicsIntegrityPassed -eq $true -and $renderIntegrityPassed -and $inputIntegrityPassed))
 $gpuTotals = @($samples | ForEach-Object {
     if (@($_.gpu_process_memory).Count -gt 0) {
@@ -249,6 +286,11 @@ if($ioSamples.Count -ge 2){
 }
 $summary = [ordered]@{
     name=$Name; map=$Map; fps_option=$Fps; world_confirmed=$report.world_confirmed
+    executable_path=$exe; executable_sha256=$launcherHash; adjacent_runtime_sha256=$runtimeHash
+    host_memory_before=$hostBefore; external_compiler_samples=@($samples|Where-Object {@($_.concurrent_compilers).Count -gt 0}).Count
+    preflight_min_available_ram_mib=$MinAvailableRamMiB; preflight_min_commit_headroom_mib=$MinCommitHeadroomMiB; host_commit_headroom_before_mib=$commitHeadroomMiB
+    severe_memory_pressure_observed=(@($samples|Where-Object {$_.system_memory.AvailableMBytes -lt 512}).Count -gt 0)
+    one_percent_low=$onePercentLow; one_percent_low_passed=[bool]$onePercentPassed
     renderer_profile=if($Tuned){'tuned-experimental'}else{'inherited'}; renderer_environment=$rendererConfig
     gpu_logs=[bool]$GpuLogs
     warmup=$Warmup; warm_pipeline_limit=$rendererConfig['WGR_WARM_PIPELINE_LIMIT']; peak_live_pipelines=$peakLivePipelines; render_skipped_active=$renderSkipped; render_pending_active=$renderPending; render_integrity_passed=$renderIntegrityPassed
@@ -261,6 +303,7 @@ $summary = [ordered]@{
     stress_visible_hold_ms=$visibleHoldMs; stress_camera_anchor=$cameraAnchorEvent; stress_camera_observations=$cameraObservations
     input_isolation_passed=$inputIntegrityPassed; input_final=$inputLast
     frame_pacing_windows=$frameIntervals.Count; frame_intervals_measured=$measuredFrames; frames_over_16_667ms=$budgetMisses
+    required_frame_budget_ms=if($null -ne $requiredBudgetNs){$requiredBudgetNs/1000000.0}else{$null}; exact_active_worst_frame_ms=if($null -ne $exactWorstNs){$exactWorstNs/1000000.0}else{$null}; exact_active_tail_complete=[bool]$completeExactTail
     frame_interval_max_ms=if($measuredFrames){($frameIntervals|Measure-Object max_us -Maximum).Maximum/1000}else{$null}
     frame_interval_worst_window_p99_ms=if($measuredFrames){($frameIntervals|Measure-Object p99_us -Maximum).Maximum/1000}else{$null}
     frame_pacing_passed=[bool]$framePacingPassed
@@ -296,4 +339,4 @@ $summary = [ordered]@{
 $summary | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $project "artifacts/perf-$Name-summary.json")
 $summary | ConvertTo-Json -Depth 5
 if (-not $report.world_confirmed) { throw 'O mundo não foi confirmado; FPS de loading não conta.' }
-if (($isStress -or $MinimumFps -gt 0) -and -not $performancePassed) { throw 'Gate reprovado: carga incompleta, reinício, FPS abaixo do mínimo, frames acima de 16,667 ms, falha de física ou integridade gráfica.' }
+if (($isStress -or $MinimumFps -gt 0) -and -not $performancePassed) { throw ('Gate reprovado: carga incompleta, reinício, FPS abaixo de {0}, frame acima do orçamento de {1} ms, falha de física ou integridade gráfica.' -f $MinimumFps,($requiredBudgetNs/1000000.0)) }

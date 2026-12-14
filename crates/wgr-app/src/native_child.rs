@@ -52,6 +52,9 @@ impl NativeChild {
         let mut command = Command::new(executable);
         command
             .creation_flags(0x0800_0000)
+            // Port 8b0b5899ed traps in PostFX depth at 2x, 4x and 8x MSAA.
+            // Override only this session. Keep FXAA and the saved profile intact.
+            .arg("-multiSample=0")
             .env("WGR_PORT_DESCRIPTOR", descriptor)
             .env(
                 "WGR_WASM_FILE",

@@ -282,8 +282,8 @@ pub fn start(mem: &SharedMemory, table: u64) {
     std::thread::Builder::new()
         .name("io".into())
         .spawn(move || {
-            if crate::remote::enabled() {
-                serve_remote(mem, table)
+            if let Some(files) = crate::remote::manifest_files() {
+                serve_remote(mem, table, files)
             } else {
                 serve_loop(mem, table)
             }
@@ -292,8 +292,7 @@ pub fn start(mem: &SharedMemory, table: u64) {
     eprintln!("[io] native I/O thread started (table=0x{table:x})");
 }
 
-fn serve_remote(mem: SharedMemory, table: u64) {
-    let files = std::sync::Arc::new(manifest_files());
+fn serve_remote(mem: SharedMemory, table: u64, files: &'static [(String, u64)]) {
     let worker_count = std::env::var("WGR_IO_WORKERS")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
@@ -322,7 +321,6 @@ fn serve_remote(mem: SharedMemory, table: u64) {
                 continue;
             }
             let mem = mem.clone();
-            let files = files.clone();
             workers.spawn(move || {
                 let word = |n: u64| atomic_i32(&mem, row + n*4).load(Ordering::Acquire) as u32 as u64;
                 let id = word(1) as usize;

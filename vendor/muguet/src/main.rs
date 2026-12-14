@@ -321,10 +321,34 @@ fn main() -> Result<()> {
     .collect();
     args.extend(startup.engine_args.clone());
 
+    // Experimental guest physics tuning. Keep the normal default unchanged
+    // until the guest acknowledges the setting and a real stress test passes.
+    if let Some(kib) = physics_scratch_kib(std::env::var("WGR_PHYSICS_SCRATCH_KIB").ok().as_deref())
+    {
+        args.push(format!("-scratchpadsizekb={kib}"));
+    }
+
     args.extend(std::env::args().skip(1).filter(|a| !a.starts_with("-psn_")));
 
     bridge::start();
     app::run(rt, startup, args)
+}
+
+fn physics_scratch_kib(value: Option<&str>) -> Option<u32> {
+    value?
+        .parse::<u32>()
+        .ok()
+        .filter(|n| (1024..=65536).contains(n))
+}
+
+#[cfg(test)]
+#[test]
+fn physics_scratch_override_is_bounded_and_opt_in() {
+    assert_eq!(physics_scratch_kib(None), None);
+    assert_eq!(physics_scratch_kib(Some("0")), None);
+    assert_eq!(physics_scratch_kib(Some("65537")), None);
+    assert_eq!(physics_scratch_kib(Some("16384")), Some(16384));
+    assert_eq!(physics_scratch_kib(Some("bad")), None);
 }
 
 pub fn make_runtime(startup: &config::Startup) -> Result<Arc<Runtime>> {
@@ -493,7 +517,12 @@ fn code_cache(startup: &config::Startup) -> Result<std::path::PathBuf> {
     let mp_key = {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (patch::VERSION, mp::COMMANDS, host::MISSING_TEXT).hash(&mut h);
+        (
+            patch::VERSION,
+            mp::runtime_commands().as_ref(),
+            host::MISSING_TEXT,
+        )
+            .hash(&mut h);
         h.finish() as u32
     };
     Ok(startup
@@ -524,7 +553,7 @@ fn load_module(engine: &Engine, startup: &config::Startup) -> Result<Module> {
         .flatten()
     {
         let name = e.file_name().to_string_lossy().into_owned();
-        if name.starts_with("game-") && name.ends_with(".cwasm") {
+        if !mp::gameplay_test_enabled() && name.starts_with("game-") && name.ends_with(".cwasm") {
             let _ = std::fs::remove_file(e.path());
         }
     }
@@ -536,7 +565,8 @@ fn load_module(engine: &Engine, startup: &config::Startup) -> Result<Module> {
 fn compile_patched(engine: &Engine, wasm_path: &std::path::Path) -> Result<Module> {
     let wasm = std::fs::read(wasm_path).with_context(|| format!("{}", wasm_path.display()))?;
     let t = Instant::now();
-    let patched = patch::patch(&wasm, mp::COMMANDS)?;
+    let patched = patch::patch(&wasm, mp::runtime_commands().as_ref())?;
+    drop(wasm);
     eprintln!("[host] multiplayer hooks added in {:?}", t.elapsed());
     Module::new(engine, &patched)
         .map_err(anyhow::Error::from)
@@ -930,16 +960,16 @@ pub fn mem_base_len(mem: &SharedMemory) -> (*mut u8, usize) {
 }
 pub fn read_u64(mem: &SharedMemory, addr: u64) -> Option<u64> {
     let (base, len) = mem_base_len(mem);
-    let a = addr as usize;
-    if a + 8 > len {
+    let a = usize::try_from(addr).ok()?;
+    if !guest_range_valid(len, a, 8) {
         return None;
     }
     unsafe { Some(std::ptr::read_unaligned(base.add(a) as *const u64)) }
 }
 pub fn read_u32(mem: &SharedMemory, addr: u64) -> Option<u32> {
     let (base, len) = mem_base_len(mem);
-    let a = addr as usize;
-    if a + 4 > len {
+    let a = usize::try_from(addr).ok()?;
+    if !guest_range_valid(len, a, 4) {
         return None;
     }
     unsafe { Some(std::ptr::read_unaligned(base.add(a) as *const u32)) }
@@ -952,16 +982,20 @@ pub fn write_u32(mem: &SharedMemory, addr: u64, v: u32) -> bool {
 }
 pub fn read_bytes(mem: &SharedMemory, addr: u64, n: u64) -> Vec<u8> {
     let (base, len) = mem_base_len(mem);
-    let (a, n) = (addr as usize, n as usize);
-    if a + n > len {
+    let (Ok(a), Ok(n)) = (usize::try_from(addr), usize::try_from(n)) else {
+        return Vec::new();
+    };
+    if !guest_range_valid(len, a, n) {
         return Vec::new();
     }
     unsafe { std::slice::from_raw_parts(base.add(a), n).to_vec() }
 }
 pub fn write_bytes(mem: &SharedMemory, addr: u64, data: &[u8]) -> bool {
     let (base, len) = mem_base_len(mem);
-    let a = addr as usize;
-    if a + data.len() > len {
+    let Ok(a) = usize::try_from(addr) else {
+        return false;
+    };
+    if !guest_range_valid(len, a, data.len()) {
         return false;
     }
     heapcheck::note(addr, data.len() as u64, "host write");
@@ -972,7 +1006,9 @@ pub fn write_bytes(mem: &SharedMemory, addr: u64, data: &[u8]) -> bool {
 }
 pub fn read_cstr(mem: &SharedMemory, addr: u64) -> String {
     let (base, len) = mem_base_len(mem);
-    let mut a = addr as usize;
+    let Ok(mut a) = usize::try_from(addr) else {
+        return String::new();
+    };
     let mut out = Vec::new();
     while a < len && out.len() < 65536 {
         let b = unsafe { *base.add(a) };
@@ -982,7 +1018,24 @@ pub fn read_cstr(mem: &SharedMemory, addr: u64) -> String {
         out.push(b);
         a += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    // Valid UTF-8 is the usual path (paths, shader labels and engine logs).
+    // Reuse the owned buffer rather than copying it into a second allocation.
+    String::from_utf8(out)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
+}
+
+#[inline]
+fn guest_range_valid(len: usize, start: usize, size: usize) -> bool {
+    start <= len && size <= len - start
+}
+
+#[test]
+fn guest_ranges_reject_wrapped_addresses() {
+    assert!(guest_range_valid(1024, 1016, 8));
+    assert!(guest_range_valid(1024, 1024, 0));
+    assert!(!guest_range_valid(1024, 1017, 8));
+    assert!(!guest_range_valid(1024, usize::MAX, 8));
+    assert!(!guest_range_valid(1024, 1, usize::MAX));
 }
 
 #[cfg(target_vendor = "apple")]

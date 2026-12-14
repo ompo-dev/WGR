@@ -2,9 +2,21 @@
 
 Atualização em 29/10/2026. O backend padrão executa binários WASM com Wasmtime 50, sem WebView2. A fixture original Órbita já comprovou execução, entrada e save no host Rust/GPUI. O adaptador GTA nativo já apresentou cenários e recebeu controles em teste local, permanecendo em estabilização, reutilizando [Muguet](https://github.com/c22dev/muguet) no commit `728c195ab02c746a1f2d626238bfe030b2f561fb`, adaptado para Windows. **Compilação não comprova GTA jogável nem melhora de desempenho; a validação de cena, áudio e entrada permanece obrigatória.**
 
-O host `wgr-rage.exe` usa Wasmtime, wgpu nativo/DirectX ou Vulkan, CPAL e threads do sistema. A superfície gráfica é um HWND filho da janela WGR; a barra e os componentes Momor permanecem no launcher. O protocolo GPU compartilhado é interpretado em Rust. Não há navegação de página, iframe ou fallback automático para navegador. O binário da engine é validado por SHA-256 antes da compilação. Os dados são lidos por intervalos via `HttpClient`/`DiskCache` existentes, com cache quente de 48 MiB e orçamento de disco de até 2 GiB incluindo o código compilado. Buffers temporários de leitura e memória da engine são adicionais ao cache quente.
+O host `wgr-rage.exe` usa Wasmtime, wgpu nativo com DirectX ou Vulkan, CPAL e threads do sistema. A superfície gráfica é um HWND filho da janela WGR. A barra e os componentes Momor permanecem no launcher. Rust interpreta o protocolo GPU compartilhado e lê os dados por intervalos via `HttpClient` e `DiskCache`. Não há navegação de página, iframe ou fallback automático para navegador.
 
 O suporte depende do ABI do port. Um `.wasm` Emscripten não é automaticamente WASI, nem um executável PE/ELF. Outros contratos exigem adaptadores e devem falhar explicitamente quando não implementados. A feature Cargo `web-compat` mantém o backend anterior apenas para diagnóstico explícito; não é parte do player padrão.
+
+## Transporte e consumo em 13/12/2026
+
+O runtime verifica o SHA-256 do WASM em blocos de 64 KiB, com limite de 256 MiB. Quando o código compilado já está em cache, essa verificação dispensa carregar o arquivo inteiro na RAM. Na primeira compilação, o host libera o buffer original assim que termina de gerar a versão adaptada.
+
+O manifesto, a lista de inicialização e o índice de shaders têm limite de 8 MiB cada. A última confirmação bem-sucedida da origem vale por 24 horas, mesmo quando a resposta traz os mesmos bytes. Uma falha de rede ou de validação mantém o prazo anterior. O fallback offline exige conteúdo válido da mesma origem.
+
+Os leitores de dados usam os IDs e caminhos do manifesto validado. A pré-carga seleciona até 2.048 cabeçalhos no total, com prioridade para os arquivos de inicialização. O transporte e o renderizador compartilham o índice de shaders em memória. O modo local continua lendo o índice da pasta do jogo.
+
+O orçamento de disco varia de 2 a 6 GiB. Para obter a cota de dados, o host desconta o WASM, os arquivos de código compilado e uma margem de 16 MiB. O transporte grava até 64 blocos de 128 KiB por transação. Os arquivos em uso permanecem protegidos contra expulsão. As leituras de disco verificam o SHA-256 integral.
+
+O cache em RAM descarta a capacidade excedente antes de compartilhar cada buffer. `hot_cache_bytes` informa a soma das capacidades retidas e `hot_cache_capacity_bytes` informa o limite configurado. O padrão é de 256 MiB. A conta exclui chaves, índices, buffers em uso fora do cache, memória da engine e VRAM.
 
 ## Contrato medido
 

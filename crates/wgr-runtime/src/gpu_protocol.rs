@@ -14,6 +14,7 @@ pub struct Ring {
     base: u64,
     size: u32,
     tail: u32,
+    words: Vec<u32>,
 }
 impl Ring {
     pub fn new(memory: GuestMemory, base: u64, size: u32) -> Result<Self> {
@@ -31,6 +32,7 @@ impl Ring {
             base,
             size,
             tail: DATA,
+            words: Vec::new(),
         })
     }
     /// Only the actual GPU backend may announce readiness.
@@ -38,7 +40,7 @@ impl Ring {
         self.memory.store_u32(self.base + 4, DATA)?;
         self.memory.store_u32(self.base + 8, 1)
     }
-    pub fn next_command(&self) -> Result<Option<Command>> {
+    pub fn next_command(&mut self) -> Result<Option<Command>> {
         let head = self.memory.load_u32(self.base)?;
         ensure!(
             head >= DATA && head < self.size && head % 4 == 0,
@@ -73,12 +75,11 @@ impl Ring {
         if head > self.tail {
             ensure!(next <= head, "Payload GPU ainda não publicado");
         }
-        let words = (0..count)
-            .map(|i| self.memory.load_u32(at + 8 + u64::from(i) * 4))
-            .collect::<Result<Vec<_>>>()?;
+        self.memory
+            .load_words_into(at + 8, count as usize, &mut self.words)?;
         Ok(Some(Command {
             opcode,
-            words,
+            words: std::mem::take(&mut self.words),
             address: self.base + u64::from(self.tail) + 8,
             next,
         }))
@@ -90,7 +91,13 @@ impl Ring {
             self.memory.add_u32(self.base + 12, 1)?;
         }
         self.memory.store_u32(self.base + 4, self.tail)?;
-        self.memory.notify(self.base + 4)
+        self.memory.notify(self.base + 4)?;
+        // The command payload is no longer used by the backend. Retain the
+        // bounded allocation, not guest memory, for the next decode.
+        if command.words.capacity() <= 32768 && command.words.capacity() > self.words.capacity() {
+            self.words = command.words;
+        }
+        Ok(())
     }
 }
 #[cfg(test)]
@@ -117,5 +124,31 @@ mod tests {
         memory.store_u32(76, 7).unwrap();
         memory.store_u32(80, 20).unwrap();
         assert!(ring.next_command().is_err());
+    }
+
+    #[test]
+    fn reuses_payload_storage_without_stale_words() {
+        let runtime = crate::NativeRuntime::new().unwrap();
+        let memory = GuestMemory::new64(&runtime.engine, 1, 1, 65536).unwrap();
+        let mut ring = Ring::new(memory.clone(), 0, 4096).unwrap();
+        ring.ready().unwrap();
+        memory.store_u32(0, 100).unwrap();
+        memory.store_u32(64, 0).unwrap();
+        memory.store_u32(68, 4).unwrap();
+        for i in 0..4 {
+            memory.store_u32(72 + i * 4, i as u32 + 10).unwrap();
+        }
+        memory.store_u32(88, 0).unwrap();
+        memory.store_u32(92, 1).unwrap();
+        memory.store_u32(96, 99).unwrap();
+        let first = ring.next_command().unwrap().unwrap();
+        assert_eq!(first.words, [10, 11, 12, 13]);
+        let address = first.words.as_ptr();
+        ring.acknowledge(first).unwrap();
+        let second = ring.next_command().unwrap().unwrap();
+        assert_eq!(second.words, [99]);
+        assert_eq!(second.words.as_ptr(), address);
+        ring.acknowledge(second).unwrap();
+        assert!(ring.next_command().unwrap().is_none());
     }
 }

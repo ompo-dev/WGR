@@ -9,6 +9,7 @@ use wgpu::{DeviceDescriptor, Instance, RequestAdapterOptions};
 use wgr_player::gpu::upload::{BufferUpload, parse_texture_upload};
 use wgr_player::gpu::worker::{Object, Worker};
 use wgr_runtime::NativeRuntime;
+use wgr_runtime::gpu_protocol::Ring;
 use wgr_runtime::shared::GuestMemory;
 
 const VS_HASH: (u32, u32) = (0xdead_beef, 0);
@@ -316,6 +317,91 @@ fn executes_the_ring_until_a_drawn_pixel_is_read_back() {
             read_pixel(&device, &queue, &worker, id),
             [0, 0, 255, 255],
             "desenho indexado, stride e offset no alvo {id}"
+        );
+    }
+
+    // Exercise the actual decoder + drain + GPU, rather than just invoking
+    // individual worker methods. The fixture is independent of game assets.
+    let bench = std::env::var("WGR_GENERIC_GPU_BENCH").as_deref() == Ok("1");
+    let workloads: &[usize] = if bench { &[128, 512, 1024] } else { &[64] };
+    for &draws in workloads {
+        let frames = if bench { 30 } else { 4 };
+        let size = if bench { 131072 } else { 4096 };
+        let guest = GuestMemory::new64(runtime.engine(), 4, 4, 4 * 65536).unwrap();
+        let mut ring = Ring::new(guest.clone(), 0, size).unwrap();
+        ring.ready().unwrap();
+        let mut cursor = 64u32;
+        let mut times = Vec::new();
+        for frame in 0..frames + 1 {
+            let pixel = if frame % 2 == 0 {
+                [255, 0, 0, 255]
+            } else {
+                [0, 0, 255, 255]
+            };
+            let mut words = Vec::new();
+            let mut append = |op: u32, payload: &[u32]| {
+                words.extend([op, payload.len() as u32]);
+                words.extend_from_slice(payload);
+            };
+            let mut upload = vec![1, 0, 0, 0, 0, 0, 4, 4, 1, 16, 4, 64];
+            upload.extend(std::iter::repeat_n(u32::from_le_bytes(pixel), 16));
+            append(13, &upload);
+            for n in 0..draws {
+                if n % 32 == 0 {
+                    targets[0] = if n / 32 % 2 == 0 { 2 } else { 5 };
+                    append(26, &targets);
+                }
+                append(32, &[1, 3, 1, 0, 0, 0]);
+            }
+            append(7, &[targets[0]]);
+            let bytes = (words.len() * 4) as u32;
+            assert!(64 + bytes + 8 < size);
+            if cursor + bytes + 8 >= size {
+                guest.store_u32(u64::from(cursor), 1).unwrap();
+                guest.store_u32(u64::from(cursor + 4), 0).unwrap();
+                // Publish and consume the wrap before reusing the start. A
+                // repeated batch can otherwise make head equal the old tail.
+                guest.store_u32(0, 64).unwrap();
+                let wrapped = wgr_player::drain::pump(&mut ring, &mut worker, &guest, 1).unwrap();
+                assert_eq!(wrapped.commands, 0);
+                assert_eq!(guest.load_u32(4).unwrap(), 64);
+                cursor = 64;
+            }
+            for word in words {
+                guest.store_u32(u64::from(cursor), word).unwrap();
+                cursor += 4;
+            }
+            guest.store_u32(0, cursor).unwrap();
+            let start = std::time::Instant::now();
+            let stats = wgr_player::drain::pump(
+                &mut ring,
+                &mut worker,
+                &guest,
+                draws + draws.div_ceil(32) + 3,
+            )
+            .unwrap();
+            assert_eq!(stats.frames, 1);
+            assert_eq!(stats.commands as usize, draws + draws.div_ceil(32) + 2);
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .unwrap();
+            if frame != 0 {
+                times.push(start.elapsed().as_secs_f64() * 1000.0);
+            }
+            assert_eq!(read_pixel(&device, &queue, &worker, targets[0]), pixel);
+            assert_eq!(guest.load_u32(4).unwrap(), cursor);
+        }
+        times.sort_by(f64::total_cmp);
+        println!(
+            "generic_gpu_fixture adapter={:?} draws_per_frame={draws} frames={frames} median_ms={:.3} worst_ms={:.3} min_completed_fps={:.2} pixel_checks={}",
+            adapter.get_info().name,
+            times[times.len() / 2],
+            times[times.len() - 1],
+            1000.0 / times[times.len() - 1],
+            frames + 1
         );
     }
 }

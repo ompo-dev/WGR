@@ -203,6 +203,7 @@ pub struct NativeModule {
 pub struct CoreInstance {
     store: Store<StoreLimits>,
     instance: Instance,
+    step_function: Option<wasmtime::TypedFunc<(i32, i32), i32>>,
 }
 impl NativeModule {
     /// Core modules need no host ABI. Emscripten/WASI modules must be linked by
@@ -238,15 +239,25 @@ impl NativeModule {
         store.set_epoch_deadline(1);
         let instance = Instance::new(&mut store, &self.module, &[])
             .map_err(|e| anyhow::anyhow!("Instanciação: {e:#}"))?;
-        Ok(CoreInstance { store, instance })
+        Ok(CoreInstance {
+            store,
+            instance,
+            step_function: None,
+        })
     }
 }
 impl CoreInstance {
     pub fn step(&mut self, value: i32, delta: i32) -> Result<i32> {
-        let function = self
-            .instance
-            .get_typed_func::<(i32, i32), i32>(&mut self.store, "step")
-            .map_err(|e| anyhow::anyhow!("Contrato step(i32,i32)->i32: {e:#}"))?;
+        // Export handles are instance/store scoped. Resolve the stable
+        // signature once, preserving the error for modules without step.
+        if self.step_function.is_none() {
+            self.step_function = Some(
+                self.instance
+                    .get_typed_func::<(i32, i32), i32>(&mut self.store, "step")
+                    .map_err(|e| anyhow::anyhow!("Contrato step(i32,i32)->i32: {e:#}"))?,
+            );
+        }
+        let function = self.step_function.as_ref().unwrap();
         function
             .call(&mut self.store, (value, delta))
             .map_err(|e| anyhow::anyhow!("Execução nativa: {e:#}"))
@@ -266,6 +277,47 @@ mod tests {
         let mut instance = module.instantiate_core(16 * 1024 * 1024).unwrap();
         assert_eq!(instance.step(480, 4).unwrap(), 484);
         assert_eq!(instance.step(484, -7).unwrap(), 477);
+    }
+    #[test]
+    #[ignore = "microbenchmark A/B de chamadas Wasm em release"]
+    fn benchmark_export_calls() {
+        use std::{hint::black_box, time::Instant};
+        let runtime = NativeRuntime::new().unwrap();
+        let module = runtime
+            .compile(include_bytes!("../../../fixtures/orbit/math.wasm"))
+            .unwrap();
+        let mut instance = module.instantiate_core(16 * 1024 * 1024).unwrap();
+        let mut old = vec![];
+        let mut new = vec![];
+        for round in 0..7 {
+            for variant in [round % 2, 1 - round % 2] {
+                let start = Instant::now();
+                let mut result = 0;
+                for _ in 0..100_000 {
+                    result = if variant == 0 {
+                        instance
+                            .instance
+                            .get_typed_func::<(i32, i32), i32>(&mut instance.store, "step")
+                            .unwrap()
+                            .call(&mut instance.store, (black_box(result), 1))
+                            .unwrap()
+                    } else {
+                        instance.step(black_box(result), 1).unwrap()
+                    };
+                }
+                assert_eq!(result, 100_000);
+                (if variant == 0 { &mut old } else { &mut new })
+                    .push(start.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+        old.sort_by(f64::total_cmp);
+        new.sort_by(f64::total_cmp);
+        println!(
+            "export_calls count=100000 old_ms={:.3} new_ms={:.3} speedup={:.2}",
+            old[3],
+            new[3],
+            old[3] / new[3]
+        );
     }
     #[test]
     fn missing_host_abi_is_explicit() {

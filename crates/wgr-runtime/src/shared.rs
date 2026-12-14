@@ -73,6 +73,27 @@ impl GuestMemory {
     pub fn load_u32(&self, address: u64) -> Result<u32> {
         Ok(u32::from_le(self.word(address)?.load(Ordering::Acquire)))
     }
+    /// Read a bounded, aligned word span into caller-owned reusable storage.
+    /// Atomic loads remain necessary for shared memory; range validation is
+    /// performed once rather than once per word.
+    pub(crate) fn load_words_into(
+        &self,
+        address: u64,
+        count: usize,
+        words: &mut Vec<u32>,
+    ) -> Result<()> {
+        ensure!(address.is_multiple_of(4), "Word compartilhada desalinhada");
+        ensure!(count <= 32768, "Comando GPU excede 128 KiB");
+        let start = self.range(address, count * 4)?;
+        let data = self.inner.data();
+        words.clear();
+        words.extend((0..count).map(|i| {
+            let cell =
+                unsafe { AtomicU32::from_ptr(data.as_ptr().add(start + i * 4).cast_mut().cast()) };
+            u32::from_le(cell.load(Ordering::Acquire))
+        }));
+        Ok(())
+    }
     pub fn store_u32(&self, address: u64, value: u32) -> Result<()> {
         self.word(address)?.store(value.to_le(), Ordering::Release);
         Ok(())
@@ -149,6 +170,68 @@ impl GuestMemory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bulk_words_reject_bad_ranges_without_changing_output() {
+        let runtime = crate::NativeRuntime::new().unwrap();
+        let memory = GuestMemory::new64(&runtime.engine, 1, 1, 65536).unwrap();
+        let mut words = vec![42];
+        for (address, count) in [(1, 1), (65532, 2), (0, 32769), (u64::MAX - 3, 1)] {
+            assert!(memory.load_words_into(address, count, &mut words).is_err());
+            assert_eq!(words, [42]);
+        }
+        memory.store_u32(65532, 7).unwrap();
+        memory.load_words_into(65532, 1, &mut words).unwrap();
+        assert_eq!(words, [7]);
+    }
+
+    #[test]
+    #[ignore = "microbenchmark A/B; execute em release sem outros compiladores"]
+    fn benchmark_word_decode() {
+        use std::{hint::black_box, time::Instant};
+        let runtime = crate::NativeRuntime::new().unwrap();
+        let memory = GuestMemory::new64(&runtime.engine, 1, 1, 65536).unwrap();
+        for i in 0..4096 {
+            memory.store_u32(i * 4, i as u32).unwrap();
+        }
+        for count in [4usize, 32, 256, 4096] {
+            let iterations = 1_048_576 / count;
+            let mut old = vec![];
+            let mut new = vec![];
+            let mut scratch = Vec::new();
+            for round in 0..7 {
+                for variant in [round % 2, 1 - round % 2] {
+                    let start = Instant::now();
+                    for _ in 0..iterations {
+                        let address = black_box(0u64);
+                        let count = black_box(count);
+                        if variant == 0 {
+                            let words = (0..count)
+                                .map(|i| memory.load_u32(address + (i * 4) as u64))
+                                .collect::<Result<Vec<_>>>()
+                                .unwrap();
+                            black_box(&words);
+                        } else {
+                            memory
+                                .load_words_into(address, count, &mut scratch)
+                                .unwrap();
+                            black_box(&scratch);
+                        }
+                    }
+                    (if variant == 0 { &mut old } else { &mut new })
+                        .push(start.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+            old.sort_by(f64::total_cmp);
+            new.sort_by(f64::total_cmp);
+            assert_eq!(scratch, (0..count as u32).collect::<Vec<_>>());
+            println!(
+                "word_decode count={count} iterations={iterations} old_ms={:.3} new_ms={:.3} speedup={:.2}",
+                old[3],
+                new[3],
+                old[3] / new[3]
+            );
+        }
+    }
     #[test]
     fn native_threads_share_one_memory64() {
         let runtime = crate::NativeRuntime::new().unwrap();

@@ -2373,6 +2373,34 @@ static SHARED_CPU_STAGE: LazyLock<bool> =
     LazyLock::new(|| std::env::var("WGR_SHARED_CPU_STAGE").as_deref() == Ok("1"));
 static RING_STATS: LazyLock<bool> =
     LazyLock::new(|| std::env::var("WGR_RING_STATS").as_deref() == Ok("1"));
+// Only throttle polling while commands are actively arriving. Idle, frame
+// boundaries and explicit GPU waits must continue to make forward progress.
+static COMPLETION_POLL_INTERVAL: LazyLock<Duration> = LazyLock::new(|| {
+    Duration::from_micros(
+        std::env::var("WGR_COMPLETION_POLL_US")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&v| v <= 1000)
+            .unwrap_or(0),
+    )
+});
+
+fn completion_poll_due(force: bool, elapsed: Duration, interval: Duration) -> bool {
+    force || elapsed >= interval
+}
+
+#[test]
+fn completion_poll_budget_never_delays_idle_or_frame_boundaries() {
+    let interval = Duration::from_micros(250);
+    assert!(!completion_poll_due(
+        false,
+        Duration::from_micros(249),
+        interval
+    ));
+    assert!(completion_poll_due(false, interval, interval));
+    assert!(completion_poll_due(true, Duration::ZERO, interval));
+    assert!(completion_poll_due(false, Duration::ZERO, Duration::ZERO));
+}
 
 // Queue::write_buffer copies its input before returning. CPU staging is
 // therefore reusable once all dirty ranges have been uploaded; the GPU
@@ -2612,6 +2640,7 @@ pub struct Gpu {
     pending_resolve: Vec<(u32, u32, Vec<u32>)>,
     pending_events: Vec<(u32, u32, u64)>,
     pending_maps: Vec<PendingMap>,
+    last_completion_poll: Instant,
     readback_batch: Vec<(Buffer, MapKind)>,
     readback_pool: HashMap<u64, Vec<Buffer>>,
     readback_pool_bytes: u64,
@@ -2974,6 +3003,7 @@ impl Gpu {
             pending_resolve: Vec::new(),
             pending_events: Vec::new(),
             pending_maps: Vec::new(),
+            last_completion_poll: Instant::now(),
             readback_batch: Vec::new(),
             readback_pool: HashMap::new(),
             readback_pool_bytes: 0,
@@ -3301,8 +3331,8 @@ impl Gpu {
                     std::thread::sleep(Duration::from_millis(50));
                 }
             }
-            self.service_completions();
             let head = self.hdr(0).load(Ordering::SeqCst);
+            self.service_completions(head == tail);
             if head == tail {
                 if !self.pending_events.is_empty() || !self.pending_resolve.is_empty() {
                     if *PERF_DIAGNOSTICS {
@@ -3387,7 +3417,7 @@ impl Gpu {
                 executed = 0;
                 self.hdr(1).store(tail, Ordering::SeqCst);
                 let _ = self.mem.atomic_notify(self.ring + 4, u32::MAX);
-                self.service_completions();
+                self.service_completions(false);
             }
         }
         self.flush_readbacks();
@@ -9948,15 +9978,28 @@ impl Gpu {
         });
     }
 
-    fn service_completions(&mut self) {
+    fn service_completions(&mut self, force_poll: bool) {
+        let inflight = self.inflight.load(Ordering::SeqCst);
+        if self.pending_maps.is_empty() && inflight == 0 {
+            return;
+        }
         let phase_start = (*FRAME_PHASES).then(Instant::now);
         // Poll once for both mappings and queue callbacks. Publish all
         // ready query results *after* polling, before the next ring wait.
-        if !self.pending_maps.is_empty() || self.inflight.load(Ordering::SeqCst) > 0 {
+        if completion_poll_due(
+            force_poll,
+            self.last_completion_poll.elapsed(),
+            *COMPLETION_POLL_INTERVAL,
+        ) {
             let _ = self.device.poll(PollType::Poll);
+            self.last_completion_poll = Instant::now();
         }
         self.process_maps();
-        self.apply_query_results();
+        // Queue callbacks publish their batch before decrementing inflight;
+        // the renderer is the sole producer of submissions and consumer of results.
+        if inflight != 0 {
+            self.apply_query_results();
+        }
         if *FRAME_PHASES {
             self.frame_phases.completion_us += phase_us(phase_start);
         }
@@ -10512,7 +10555,7 @@ impl Gpu {
                 self.frame_phases.fence_us += fence_start.elapsed().as_micros() as u64;
             }
         }
-        self.service_completions();
+        self.service_completions(true);
     }
 
     fn log_fps(&mut self) {

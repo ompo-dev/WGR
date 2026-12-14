@@ -523,6 +523,11 @@ fn code_cache(startup: &config::Startup) -> Result<std::path::PathBuf> {
             host::MISSING_TEXT,
         )
             .hash(&mut h);
+        // Preserve the default artifact identity and isolate experimental
+        // guest layouts from it, including on the next launch.
+        if let Some(n) = patch::draw_shared_capacity()? {
+            ("draw-shared-capacity-v1", n).hash(&mut h);
+        }
         h.finish() as u32
     };
     Ok(startup
@@ -553,7 +558,11 @@ fn load_module(engine: &Engine, startup: &config::Startup) -> Result<Module> {
         .flatten()
     {
         let name = e.file_name().to_string_lossy().into_owned();
-        if !mp::gameplay_test_enabled() && name.starts_with("game-") && name.ends_with(".cwasm") {
+        if !mp::gameplay_test_enabled()
+            && patch::draw_shared_capacity()?.is_none()
+            && name.starts_with("game-")
+            && name.ends_with(".cwasm")
+        {
             let _ = std::fs::remove_file(e.path());
         }
     }

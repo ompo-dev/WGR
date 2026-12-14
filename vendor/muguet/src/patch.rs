@@ -75,8 +75,85 @@ const HOOKS: &[(&str, &str, &[Arg])] = &[
 
 const SCENARIO_CHECK: &str = "CScenarioManager::PerformCollisionChecksForScenarioPoint(CScenarioManager::CollisionCheckParams const&)";
 const MOVIE_PRELOAD: &str = "CMovieMgr::PreloadMovie(char const*, bool)";
+const DRAW_SHARED_INIT: &str = "rage::dlDrawCommandBuffer::Initialise()";
+// Fingerprint of the unmodified initializer, not of the complete game.
+// An unfamiliar guest must not receive layout-dependent rewrites.
+const DRAW_SHARED_INIT_SHA256: &str =
+    "5112bcb514c41f92f2d99bc1ecc3d2e2e4e4b0556a531059cff7ecd9b4dc90ac";
 
 pub const VERSION: u32 = 11;
+
+pub fn draw_shared_capacity() -> Result<Option<u16>> {
+    match std::env::var("WGR_DRAW_SHARED_CAPACITY") {
+        Ok(value) => parse_draw_shared_capacity(&value).map(Some),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn parse_draw_shared_capacity(value: &str) -> Result<u16> {
+    let n = value
+        .parse::<u16>()
+        .context("invalid WGR_DRAW_SHARED_CAPACITY")?;
+    anyhow::ensure!(
+        (400..=1600).contains(&n) && n % 4 == 0,
+        "WGR_DRAW_SHARED_CAPACITY must be 400..=1600, divisible by four"
+    );
+    Ok(n)
+}
+
+// The verified initializer allocates 400 * 24 bytes, initializes four
+// records per iteration, and stores the capacity as u16. Change all three
+// together; the runtime's bounds checks and other pools remain untouched.
+fn resize_draw_shared<'a>(
+    i: wasm_encoder::Instruction<'a>,
+    n: u16,
+    seen: &mut [u8; 3],
+) -> wasm_encoder::Instruction<'a> {
+    use wasm_encoder::Instruction as I;
+    match i {
+        I::I64Const(9600) => {
+            seen[0] += 1;
+            I::I64Const(i64::from(n) * 24)
+        }
+        I::I64Const(400) => {
+            seen[1] += 1;
+            I::I64Const(i64::from(n))
+        }
+        I::I32Const(400) => {
+            seen[2] += 1;
+            I::I32Const(i32::from(n))
+        }
+        other => other,
+    }
+}
+
+#[test]
+fn draw_shared_capacity_keeps_allocation_loop_and_limit_consistent() {
+    use wasm_encoder::Instruction as I;
+    for invalid in ["399", "401", "1604", "65536", "x"] {
+        assert!(parse_draw_shared_capacity(invalid).is_err());
+    }
+    let n = parse_draw_shared_capacity("800").unwrap();
+    let mut seen = [0; 3];
+    assert!(matches!(
+        resize_draw_shared(I::I64Const(9600), n, &mut seen),
+        I::I64Const(19200)
+    ));
+    assert!(matches!(
+        resize_draw_shared(I::I64Const(400), n, &mut seen),
+        I::I64Const(800)
+    ));
+    assert!(matches!(
+        resize_draw_shared(I::I32Const(400), n, &mut seen),
+        I::I32Const(800)
+    ));
+    assert!(matches!(
+        resize_draw_shared(I::Unreachable, n, &mut seen),
+        I::Unreachable
+    ));
+    assert_eq!(seen, [1; 3]);
+}
 
 fn returns(args: &[Arg]) -> bool {
     args.contains(&Arg::Local1Replaced)
@@ -96,6 +173,7 @@ struct Patcher {
     scenario_check: Option<u32>,
     movie_preload: Option<u32>,
     pool_size: Option<u32>,
+    draw_shared: Option<(u32, u16)>,
     exports: Vec<(String, u32)>,
     next_func: u32,
 }
@@ -168,6 +246,32 @@ impl Reencode for Patcher {
     ) -> Result<(), Error<Self::Error>> {
         let index = self.next_func;
         self.next_func += 1;
+        if let Some((target, n)) = self.draw_shared.filter(|(target, _)| *target == index) {
+            debug_assert_eq!(target, index);
+            if wgr_core::assets::sha256(func.as_bytes()) != DRAW_SHARED_INIT_SHA256 {
+                return Err(Error::UserError(anyhow::anyhow!(
+                    "draw shared initializer fingerprint mismatch"
+                )));
+            }
+            let mut f = self.new_function_with_parsed_locals(&func)?;
+            let mut reader = func.get_operators_reader()?;
+            let mut seen = [0; 3];
+            while !reader.eof() {
+                let i = resize_draw_shared(self.parse_instruction(&mut reader)?, n, &mut seen);
+                f.instruction(&i);
+            }
+            if seen != [1; 3] {
+                return Err(Error::UserError(anyhow::anyhow!(
+                    "draw shared initializer constants mismatch"
+                )));
+            }
+            eprintln!(
+                "[patch] draw shared capacity 400 -> {n} ({} bytes)",
+                u64::from(n) * 24
+            );
+            code.function(&f);
+            return Ok(());
+        }
         if Some(index) == self.scenario_check {
             use wasm_encoder::Instruction as I;
             let mut f = self.new_function_with_parsed_locals(&func)?;
@@ -406,6 +510,15 @@ pub fn patch(wasm: &[u8], wanted: &[(&str, &str)]) -> Result<Vec<u8>> {
         pool_size: by_name
             .get("rage::sysMemGrowBuddyAllocator::GetHeapSize() const")
             .copied(),
+        draw_shared: match draw_shared_capacity()? {
+            Some(n) => Some((
+                *by_name
+                    .get(DRAW_SHARED_INIT)
+                    .context("draw shared initializer not found")?,
+                n,
+            )),
+            None => None,
+        },
         exports,
         next_func: imported_funcs,
     };

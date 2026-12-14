@@ -94,6 +94,7 @@ try {
     $rendererConfig['WGR_GPU_BACKEND']=[Environment]::GetEnvironmentVariable('WGR_GPU_BACKEND','Process')
     $rendererConfig['WGR_DRIVER_PIPELINE_CACHE']=[Environment]::GetEnvironmentVariable('WGR_DRIVER_PIPELINE_CACHE','Process')
     $rendererConfig['WGR_UNIFORM_BELT']=[Environment]::GetEnvironmentVariable('WGR_UNIFORM_BELT','Process')
+    $rendererConfig['WGR_DRAW_SHARED_CAPACITY']=[Environment]::GetEnvironmentVariable('WGR_DRAW_SHARED_CAPACITY','Process')
     $process = Start-Process -FilePath $exe -ArgumentList $arguments -WindowStyle Normal -PassThru
 } finally {
     foreach($key in $savedEnv.Keys) { [Environment]::SetEnvironmentVariable($key,$savedEnv[$key],'Process') }
@@ -155,6 +156,7 @@ $visibleHoldMs=0; $cameraAnchorEvent=$null; $cameraObservations=@();$inputLast=$
 $frameIntervals = @()
 $ioSamples=@()
 $onePercentLow=$null
+$damagePoolWarnings=$null; $deformationSkipped=$null; $fallenVehicles=$null
 $activeFps=@(); $phaseFps=@{spawn=@();formation=@();detonation=@();wreckage=@()}; $phase='spawn'; $activeEndSeconds=$null; $scenarioVersion=$null; $physicsWarningFirst=$null; $physicsWarningLast=$null; $renderFirst=$null; $renderLast=$null; $peakLivePipelines=0
 if ($isStress -and $report.diagnostic.game_id) {
     $logPath = Join-Path $env:LOCALAPPDATA ('WGR/profiles/'+$report.diagnostic.game_id+'/native-logs/output.log')
@@ -208,7 +210,14 @@ if ($isStress -and $report.diagnostic.game_id) {
     if ((Test-Path -LiteralPath $logPath) -and (Get-Item -LiteralPath $logPath).LastWriteTime -ge $benchmarkStarted) {
         Copy-Item -LiteralPath $logPath -Destination (Join-Path $project "artifacts/$Name-output.log") -Force
         $engineLog = Join-Path (Split-Path $logPath) 'engine.log'
-        if ((Test-Path -LiteralPath $engineLog) -and (Get-Item -LiteralPath $engineLog).LastWriteTime -ge $benchmarkStarted) { Copy-Item -LiteralPath $engineLog -Destination (Join-Path $project "artifacts/$Name-engine.log") -Force }
+        if ((Test-Path -LiteralPath $engineLog) -and (Get-Item -LiteralPath $engineLog).LastWriteTime -ge $benchmarkStarted) {
+            Copy-Item -LiteralPath $engineLog -Destination (Join-Path $project "artifacts/$Name-engine.log") -Force
+            # Scratchpad alone misses deformation capacity failures. Count
+            # the complete engine log, including the last partial sample.
+            $damagePoolWarnings=@(Select-String -LiteralPath $engineLog -SimpleMatch 'Ran out of DamageDrawItems').Count
+            $deformationSkipped=@(Select-String -LiteralPath $engineLog -SimpleMatch 'Deformation is not processed due to running out of DamageDrawItems pool').Count
+            $fallenVehicles=@(Select-String -LiteralPath $engineLog -SimpleMatch 'Another vehicle has fallen through the map').Count
+        }
     }
 }
 if ($isStress) { $values=@($activeFps | Sort-Object) }
@@ -236,7 +245,7 @@ $tail = @($onePercentLow.slowest_ns | Where-Object {$null -ne $_})
 $exactWorstNs = if($tail.Count){[long]($tail | Measure-Object -Maximum).Maximum}else{$null}
 $completeExactTail = $null -ne $onePercentLow -and $onePercentLow.frames -ge 100 -and $onePercentLow.frames -le 65536 -and $tail.Count -eq [math]::Ceiling($onePercentLow.frames/100.0) -and $tail.Count -eq $onePercentLow.slow_frames -and $exactWorstNs -gt 0
 $framePacingPassed = $frameIntervals.Count -ge 20 -and $measuredFrames -gt 0 -and $frameOverflow -eq 0 -and $completeExactTail -and $null -ne $requiredBudgetNs -and $exactWorstNs -le $requiredBudgetNs
-$physicsIntegrityPassed = if ($null -ne $physicsWarningLast) { $physicsWarningLast -eq 0 } else { $null }
+$physicsIntegrityPassed = if ($null -ne $physicsWarningLast -and $null -ne $damagePoolWarnings -and $null -ne $deformationSkipped -and $null -ne $fallenVehicles) { $physicsWarningLast -eq 0 -and $damagePoolWarnings -eq 0 -and $deformationSkipped -eq 0 -and $fallenVehicles -eq 0 } else { $null }
 $renderSkipped=if($null -ne $renderFirst -and $null -ne $renderLast){[long]$renderLast.skipped_draws-[long]$renderFirst.skipped_draws}else{$null}
 $renderPending=if($null -ne $renderFirst -and $null -ne $renderLast){[long]$renderLast.pending_pipeline_draws-[long]$renderFirst.pending_pipeline_draws}else{$null}
 $renderIntegrityPassed=($null -ne $renderSkipped -and $renderSkipped -eq 0 -and $renderPending -eq 0 -and $renderLast.validation_errors -eq 0)
@@ -309,6 +318,7 @@ $summary = [ordered]@{
     frame_pacing_passed=[bool]$framePacingPassed
     physics_scratch_warnings_active=if($null -ne $physicsWarningFirst -and $null -ne $physicsWarningLast){$physicsWarningLast-$physicsWarningFirst}else{$null}
     physics_scratch_warnings_total=$physicsWarningLast; physics_integrity_passed=$physicsIntegrityPassed
+    physics_damage_pool_warnings=$damagePoolWarnings; physics_deformation_skipped=$deformationSkipped; physics_vehicles_fallen_through_map=$fallenVehicles
     fps_p10=if($values.Count){$values[[int][math]::Floor(($values.Count-1)*0.1)]}else{$null}
     fps_min=if($values.Count){$values[0]}else{$null}; fps_max=if($values.Count){$values[-1]}else{$null}
     linear_memory=$report.diagnostic.memory; configuration=$report.diagnostic.configuration
